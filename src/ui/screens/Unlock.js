@@ -1,0 +1,113 @@
+// Unlock — password prompt with cooldown after consecutive wrong tries.
+//
+// Cooldown rationale: a brute-force attacker with offline access to the
+// IndexedDB record can run Argon2 in batches without hitting our UI
+// limit. The cooldown is therefore for the *online* path — a kid trying
+// passwords on an unlocked device. Argon2 v3 (m=16180 KB, t=8) gives
+// each guess ~150 ms on commodity hardware; 5 wrong attempts → 30 s
+// cooldown caps the local guess rate at well under 1 / sec averaged.
+
+import { useEffect, useState } from "preact/hooks";
+
+import * as keystore from "../../keystore/index.js";
+import { KeystoreWrongPasswordError } from "../../keystore/errors.js";
+import { html } from "../htm.js";
+import { setRoute } from "../router.js";
+import { setAppState } from "../state.js";
+import {
+    Button,
+    Card,
+    Notice,
+    PasswordField,
+} from "../components.js";
+
+const MAX_WRONG_BEFORE_COOLDOWN = 5;
+const COOLDOWN_SECONDS = 30;
+
+export function Unlock() {
+    const [pw, setPw] = useState("");
+    const [busy, setBusy] = useState(false);
+    const [err, setErr] = useState(null);
+    const [wrongCount, setWrongCount] = useState(0);
+    const [cooldownUntil, setCooldownUntil] = useState(0);
+    const [tick, setTick] = useState(0);
+
+    useEffect(() => {
+        if (cooldownUntil <= Date.now()) return;
+        const id = setInterval(() => setTick((x) => x + 1), 250);
+        return () => clearInterval(id);
+    }, [cooldownUntil]);
+
+    const remaining = Math.max(0, Math.ceil((cooldownUntil - Date.now()) / 1000));
+    const onCooldown = remaining > 0;
+    void tick; // keep tick in deps so useEffect cleanup fires correctly
+
+    async function submit() {
+        if (onCooldown) return;
+        if (pw.length === 0) {
+            setErr("Введите пароль.");
+            return;
+        }
+        setErr(null);
+        setBusy(true);
+        try {
+            const session = await keystore.unlock(pw);
+            setPw("");
+            setAppState({ session });
+            setRoute("/dashboard");
+        } catch (e) {
+            if (e instanceof KeystoreWrongPasswordError) {
+                const next = wrongCount + 1;
+                setWrongCount(next);
+                if (next >= MAX_WRONG_BEFORE_COOLDOWN) {
+                    setCooldownUntil(Date.now() + COOLDOWN_SECONDS * 1000);
+                    setWrongCount(0);
+                    setErr(`Слишком много попыток. Подожди ${COOLDOWN_SECONDS} с.`);
+                } else {
+                    const left = MAX_WRONG_BEFORE_COOLDOWN - next;
+                    setErr(`Неверный пароль. Осталось попыток: ${left}.`);
+                }
+            } else {
+                setErr(e?.message ?? String(e));
+            }
+        } finally {
+            setBusy(false);
+        }
+    }
+
+    return html`<div class="auth-shell">
+        <div class="screen-narrow">
+            <header class="onboarding-hero">
+                <div class="hero-mark">Λ</div>
+                <h1>LOGOS Wallet</h1>
+                <p class="hero-tagline">Resonance Blockchain · Разблокировка</p>
+            </header>
+            <${Card}>
+                <${PasswordField}
+                    label="Пароль"
+                    value=${pw}
+                    onInput=${setPw}
+                    autocomplete="current-password"
+                    onKeyDown=${(e) => {
+                        if (e.key === "Enter" && !busy && !onCooldown) submit();
+                    }}
+                />
+                ${onCooldown
+                    ? html`<${Notice} kind="warn">Заблокировано на ${remaining}с.<//>`
+                    : null}
+                ${err && !onCooldown ? html`<${Notice} kind="error">${err}<//>` : null}
+                <div class="btn-stack">
+                    <${Button}
+                        busy=${busy}
+                        disabled=${onCooldown}
+                        onClick=${submit}
+                    >Разблокировать<//>
+                    <${Button}
+                        kind="ghost"
+                        onClick=${() => setRoute("/onboarding")}
+                    >Восстановить другой кошелёк<//>
+                </div>
+            <//>
+        </div>
+    </div>`;
+}

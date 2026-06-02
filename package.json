@@ -1,0 +1,54 @@
+{
+  "name": "wallet-lrb",
+  "version": "0.587.0",
+  "type": "module",
+  "description": "Post-quantum wallet + end-to-end encrypted messenger for the LOGOS LRB blockchain.",
+  "license": "AGPL-3.0-or-later",
+  "homepage": "https://logosblockchain.com",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/LogosLRB/WalletLRB.git"
+  },
+  "bugs": {
+    "url": "https://github.com/LogosLRB/WalletLRB/issues"
+  },
+  "keywords": [
+    "wallet",
+    "messenger",
+    "post-quantum",
+    "ml-kem",
+    "ml-dsa",
+    "double-ratchet",
+    "blockchain",
+    "logos-lrb",
+    "tor"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "build": "vite build && node scripts/inject_sri.js",
+    "build:dev": "vite build --mode development",
+    "dev": "vite",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "smoke:testnet": "node scripts/smoke-testnet.js",
+    "smoke:stealth": "node scripts/smoke-stealth.js",
+    "smoke:wallet": "node scripts/smoke-wallet.js"
+  },
+  "dependencies": {
+    "@noble/curves": "1.6.0",
+    "@noble/hashes": "1.5.0",
+    "@noble/post-quantum": "0.4.1",
+    "@scure/bip39": "1.4.0",
+    "bs58": "6.0.0",
+    "hash-wasm": "4.12.0",
+    "htm": "3.1.1",
+    "preact": "10.29.1"
+  },
+  "devDependencies": {
+    "fake-indexeddb": "6.0.0",
+    "vite": "5.4.20",
+    "vitest": "2.1.9"
+  }
+}
