@@ -6,8 +6,8 @@
 // by Rust (and vice-versa) with matching stealth_rid + spend_seed bytes.
 //
 // Helper subcommands consumed:
-//   * stealth_generate_hybrid <scan_pub_x25519_b58> <scan_pub_mlkem_b58> <sigma>
-//       → {stealth_rid, ephemeral_x25519_hex, mlkem_ct_hex, ...}
+//   * stealth_generate_recipient <scan_x_b58> <scan_kem_b58> <spend_hex> <sigma>
+//       → {stealth_rid, ephemeral_x25519_b58, mlkem_ct_b58, version}
 //   * stealth_recover_hybrid <scan_sk_x25519_hex> <scan_sk_mlkem_hex>
 //       <eph_x25519_hex> <mlkem_ct_hex> <sigma_str> <candidate_rid_b58>
 //       → {matched, recovered_rid?, spend_seed_hex?}
@@ -22,13 +22,13 @@ import bs58 from "bs58";
 
 import {
     DEFAULT_WALLET_STEALTH_SIGMA,
-    generateStealthOutput,
     hybridStealthSeed,
     recoverStealthSpendKey,
 } from "../src/stealth.js";
 import * as mlKem from "../src/crypto/ml_kem.js";
+import { childPublicKey, spendingPublicKey } from "../src/crypto/stealth_child.js";
 
-const HELPER = path.resolve(
+const HELPER = process.env.LRB_CANONICAL_HELPER ?? path.resolve(
     process.cwd(),
     "..", "..", "target", "release", "examples", "canonical_helper",
 );
@@ -62,11 +62,12 @@ function helperRustRecover({ scan_sk_x25519, scan_sk_mlkem, ephemeral_x25519, ml
     return JSON.parse(out);
 }
 
-function helperRustGenerate({ scan_pub_x25519, scan_pub_mlkem, sigma }) {
+function helperRustGenerate({ scan_pub_x25519, scan_pub_mlkem, spend_pub, sigma }) {
     const out = runHelper([
-        "stealth_generate_hybrid",
+        "stealth_generate_recipient",
         bs58.encode(asBytes(scan_pub_x25519)),
         bs58.encode(asBytes(scan_pub_mlkem)),
+        bytesToHex(spend_pub),
         sigma,
     ]);
     return JSON.parse(out);
@@ -86,6 +87,18 @@ function asBytes(v) {
     if (Array.isArray(v)) return new Uint8Array(v);
     if (typeof v === "string") return hexToBytes(v);
     throw new TypeError("asBytes: bad input type");
+}
+
+// Past outputs remain recoverable. Generate fixtures locally without re-enabling
+// legacy payment creation in the production wallet or in the node.
+function legacyOutputFixture(recipient, sigma) {
+    const ephemeral = new Uint8Array(32).fill(41);
+    const ephemeral_x25519 = x25519.getPublicKey(ephemeral);
+    const dh = x25519.getSharedSecret(ephemeral, recipient.scan_pub_x25519);
+    const { cipherText: mlkem_ct, sharedSecret } = mlKem.encapsulate(recipient.scan_pub_mlkem);
+    const spend_seed = hybridStealthSeed(dh, sharedSecret, sigma);
+    const stealth_rid = bs58.encode(ed25519.getPublicKey(spend_seed));
+    return { stealth_rid, ephemeral_x25519, mlkem_ct, spend_seed };
 }
 
 /** Build a deterministic recipient keypair pair (Stealth mode) — same
@@ -135,7 +148,7 @@ describe("stealth cross-compat: hybridStealthSeed mixing function", () => {
         const recipient = deterministicStealthRecipient(0x77);
         const sigma = "sigma-mix-test";
         // JS generate.
-        const out = generateStealthOutput(recipient.identity, sigma);
+        const out = legacyOutputFixture(recipient.identity, sigma);
         // JS recover (sanity).
         const jsRecovered = recoverStealthSpendKey({
             scan_sk_x25519: recipient.scan_sk_x25519,
@@ -197,7 +210,7 @@ describe("stealth cross-compat: required fixtures", () => {
 
     it("F1: JS generates → Rust recovers (Stealth mode recipient)", () => {
         const r = deterministicStealthRecipient(0x42);
-        const out = generateStealthOutput(r.identity, SIGMA);
+        const out = legacyOutputFixture(r.identity, SIGMA);
         const rustResult = helperRustRecover({
             scan_sk_x25519: r.scan_sk_x25519,
             scan_sk_mlkem: r.scan_sk_mlkem,
@@ -211,26 +224,28 @@ describe("stealth cross-compat: required fixtures", () => {
         expect(rustResult.spend_seed_hex).toBe(bytesToHex(out.spend_seed));
     });
 
-    it("F2: Rust generates → JS recovers (Stealth mode recipient)", () => {
+    it("F2: Rust generates V2 → JS recovers the committed public child", () => {
         const r = deterministicStealthRecipient(0x55);
+        const spend_pub = spendingPublicKey(new Uint8Array(32).fill(0x56));
         const rustOut = helperRustGenerate({
             scan_pub_x25519: r.scan_pub_x25519,
             scan_pub_mlkem: r.scan_pub_mlkem,
+            spend_pub,
             sigma: SIGMA,
         });
         const jsRecovered = recoverStealthSpendKey({
             scan_sk_x25519: r.scan_sk_x25519,
             scan_sk_mlkem: r.scan_sk_mlkem,
-            ephemeral_x25519: rustOut.ephemeral_x25519_hex,
-            mlkem_ct: rustOut.mlkem_ct_hex,
+            ephemeral_x25519: bs58.decode(rustOut.ephemeral_x25519_b58),
+            mlkem_ct: bs58.decode(rustOut.mlkem_ct_b58),
+            version: rustOut.version,
+            spend_pub,
             sigma: SIGMA,
             candidate_rid: rustOut.stealth_rid,
         });
         expect(jsRecovered).not.toBeNull();
         expect(jsRecovered.stealth_rid).toBe(rustOut.stealth_rid);
-        // Round-trip: JS-recovered seed must in turn recover the same rid
-        // when re-encoded via Ed25519 derivation.
-        const derivedPub = ed25519.getPublicKey(jsRecovered.spend_seed);
+        const derivedPub = childPublicKey(spend_pub, jsRecovered.chain_secret);
         const derivedRid = bs58.encode(derivedPub);
         expect(derivedRid).toBe(rustOut.stealth_rid);
     });
@@ -240,7 +255,7 @@ describe("stealth cross-compat: required fixtures", () => {
         // recipient's `mode` is a registry-level marker. The same
         // scan_sk_* recovers either way. We assert that explicitly here.
         const r = deterministicTransparentRecipient(0x88);
-        const out = generateStealthOutput(r.identity, SIGMA);
+        const out = legacyOutputFixture(r.identity, SIGMA);
         const rustResult = helperRustRecover({
             scan_sk_x25519: r.scan_sk_x25519,
             scan_sk_mlkem: r.scan_sk_mlkem,
@@ -257,7 +272,7 @@ describe("stealth cross-compat: required fixtures", () => {
         const alice = deterministicStealthRecipient(0xa1);
         const bob = deterministicStealthRecipient(0xb1);
         // Sender produces output for Alice.
-        const out = generateStealthOutput(alice.identity, SIGMA);
+        const out = legacyOutputFixture(alice.identity, SIGMA);
         // Bob attempts recovery with HIS scan keys against Alice's
         // ephemeral + ct → must fail.
         const jsResult = recoverStealthSpendKey({
@@ -283,7 +298,7 @@ describe("stealth cross-compat: required fixtures", () => {
 
     it("F5: tampered mlkem_ct → no recovery, no exception (implicit rejection)", () => {
         const r = deterministicStealthRecipient(0xc1);
-        const out = generateStealthOutput(r.identity, SIGMA);
+        const out = legacyOutputFixture(r.identity, SIGMA);
         const tamperedCt = new Uint8Array(out.mlkem_ct);
         tamperedCt[0] ^= 0x01;
         // JS — must NOT throw, just return null.
@@ -317,7 +332,7 @@ describe("stealth cross-compat: required fixtures", () => {
 
     it("F6: tampered ephemeral_x25519 → no recovery, no exception", () => {
         const r = deterministicStealthRecipient(0xd1);
-        const out = generateStealthOutput(r.identity, SIGMA);
+        const out = legacyOutputFixture(r.identity, SIGMA);
         const tamperedEph = new Uint8Array(out.ephemeral_x25519);
         tamperedEph[0] ^= 0x01;
         let jsThrew = false;

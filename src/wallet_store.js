@@ -53,6 +53,7 @@ export function defaultState() {
         registryStatus: "unknown",
         registryMode: null, // "Stealth" | "Transparent" | null
         inbox: [], // [{tx_id, stealth_rid, amount, block_height, spend_seed_hex, recovered_at_unix, spent}]
+        paymentContacts: [], // [{owner, address, label}]
         activity: [], // [{kind, txid?, amount?, to?, from?, block_height?, ts}]
         // scanCursor: per-rid last-scanned-height (object so a user
         // restoring on a fresh device starts from height 1, not stale).
@@ -153,7 +154,7 @@ export async function update(patch) {
 }
 
 /**
- * Append an item to a list field (`inbox` or `activity`) atomically.
+ * Append an item to a wallet list atomically.
  * Optional `dedupeBy` — caller supplies a key extractor; if any
  * existing item produces the same key, the append is a no-op (used
  * by the scan service to avoid duplicating a recovered output on a
@@ -163,7 +164,7 @@ export async function update(patch) {
  * the head — old entries fall off; new entries land at the tail.
  */
 export async function appendList(field, item, opts = {}) {
-    if (field !== "inbox" && field !== "activity") {
+    if (field !== "inbox" && field !== "activity" && field !== "paymentContacts") {
         throw new TypeError(`appendList: unsupported field ${field}`);
     }
     if (item == null || typeof item !== "object") {
@@ -338,4 +339,31 @@ function tx(db, mode, op) {
         transaction.onabort = () =>
             reject(transaction.error ?? new Error("idb tx aborted (state)"));
     });
+}
+
+export async function protectInboxItem(previous, sealedSeed, ownerRid) {
+    const db = await openWalletStateDb();
+    try {
+        await new Promise((resolve, reject) => {
+            const transaction = db.transaction(STORE_NAME, "readwrite");
+            const store = transaction.objectStore(STORE_NAME);
+            const get = store.get(RECORD_ID);
+            get.onsuccess = () => {
+                const state = get.result;
+                const current = state?.inbox?.find((item) => item.tx_id === previous.tx_id);
+                if (current && previous.spend_seed_hex &&
+                    current.spend_seed_hex === previous.spend_seed_hex &&
+                    current.stealth_rid === previous.stealth_rid) {
+                    current.sealed_seed = sealedSeed;
+                    current.owner_rid = ownerRid;
+                    delete current.spend_seed_hex;
+                    store.put(state);
+                }
+            };
+            transaction.oncomplete = resolve;
+            transaction.onabort = () => reject(transaction.error ?? new Error("Inbox migration failed"));
+        });
+    } finally {
+        db.close();
+    }
 }

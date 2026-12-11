@@ -11,7 +11,7 @@ import { html } from "../htm.js";
 import { setAppState, useAppState } from "../state.js";
 import { ridFromSession } from "../app.js";
 import * as walletStore from "../../wallet_store.js";
-import { hybridPaymentRid } from "../../tx.js";
+import { committedPaymentRid, hybridPaymentRid } from "../../tx.js";
 import { publishStealthIdentity } from "../../registry_flow.js";
 import {
     Button,
@@ -104,25 +104,37 @@ export function Receive() {
 
     const status = app.walletState?.registryStatus ?? "unknown";
     const registeredMode = app.walletState?.registryMode;
+    const keys = app.session?.secrets;
+    const committed = app.head?.committed_payment_addresses === true;
+    const legacyHybridAddress = app.head?.hybrid_payment_addresses === true && keys?.mlDsaPk
+        ? hybridPaymentRid(keys.ed25519Pub, keys.mlDsaPk)
+        : null;
+    const hybridAddress = committed && keys?.mlDsaPk
+        ? committedPaymentRid(keys.ed25519Pub, keys.mlDsaPk)
+        : legacyHybridAddress;
 
     return html`<div class="screen">
         <${ScreenHeader} title="Получить" />
 
-        ${app.head?.hybrid_payment_addresses === true && app.session?.secrets?.mlDsaPk && (() => {
-            const address = hybridPaymentRid(app.session.secrets.ed25519Pub, app.session.secrets.mlDsaPk);
-            return html`<${Card} title="Гибридный счёт LGN"><code class="rid-full">${address}</code>
-                <${CopyPill} text=${address} label="Скопировать гибридный адрес" />
-                <p>Прямые переводы LGN. Для расходования с первого поступления нужны обе подписи.</p><//>`;
-        })()}
-        <${Card} title="Ваш адрес">
-            <div class="rid-block">
+        ${hybridAddress && html`<${Card} title="Адрес для получения LGN">
+            <code class="rid-full">${hybridAddress}</code>
+            <${CopyPill} text=${hybridAddress} label="Скопировать гибридный адрес" />
+            <p>Передайте этот адрес плательщику. Для первой и последующих трат нужны обе подписи.
+                Сумма и адреса видны в блокчейне.</p>
+        <//>`}
+        <${Card} title="Совместимость со старыми кошельками">
+            ${committed && legacyHybridAddress && html`<details>
+                <summary>Показать прежний гибридный адрес</summary>
+                <code class="rid-full">${legacyHybridAddress}</code>
+                <${CopyPill} text=${legacyHybridAddress} label="Скопировать прежний гибридный адрес" />
+            </details>`}
+            <details>
+                <summary>Показать классический RID</summary>
                 <code class="rid-full">${rid}</code>
-                <${CopyPill} text=${rid} label="скопировать адрес" />
-            </div>
-            <p class="muted">
-                Любой может отправить LGN на этот адрес. Сумма и контрагент будут
-                видны в блокчейне (прозрачный приём).
-            </p>
+                <${CopyPill} text=${rid} label="Скопировать классический RID" />
+                <p>Для нового классического RID сеть может принять первую трату только с Ed25519.
+                    Для новых пополнений используйте гибридный адрес, если он доступен.</p>
+            </details>
         <//>
 
         <${Card} title="Stealth-идентификатор">
@@ -133,7 +145,7 @@ export function Receive() {
                 : null}
             ${status === "not_registered"
                 ? html`<${Notice} kind="warn">
-                    Ещё не зарегистрирован. Приватные платежи невозможны, пока не опубликуешь идентификатор.
+                    Для получения на разовые адреса сначала опубликуйте Stealth-идентификатор.
                 <//>`
                 : null}
             ${status === "checking"
@@ -147,7 +159,7 @@ export function Receive() {
                     onChange=${(e) => setMode(e.target.value)}
                     disabled=${status === "registered" || busy}
                 >
-                    <option value="Stealth">Stealth (приватный — только вы сканируете)</option>
+                    <option value="Stealth">Stealth (закрытые ключи сканирования)</option>
                     <option value="Transparent">Прозрачный (публикует секретные ключи сканирования, несовместим с чатом)</option>
                 </select>
             `} />
@@ -168,10 +180,9 @@ export function Receive() {
             }<//>
 
             <p class="muted small">
-                Режим Stealth скрывает связь входящих транзакций с твоим адресом.
-                Прозрачный режим публикует и твои секретные ключи сканирования —
-                это полезно для адресов с публичным аудитом (например, для
-                пожертвований), но снижает приватность.
+                Stealth создаёт разовый адрес. В реестре видны отправитель, разовый адрес и сумма.
+                Перевод нескольких разовых выходов на один адрес публично связывает эти выходы.
+                Прозрачный режим публикует ключи сканирования.
             </p>
         <//>
     </div>`;

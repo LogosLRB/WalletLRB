@@ -987,7 +987,7 @@ body.theme-light .topbar {
 .history-summary:hover { background: var(--bg-elev); }
 .history-dir { font-size: 0.85rem; font-weight: 600; }
 .history-amount { font-family: var(--font-mono); font-size: 0.95rem; }
-.history-counter { font-family: var(--font-mono); color: var(--muted); font-size: 0.85rem; }
+.history-counter { overflow-wrap: anywhere; min-width: 0; font-family: var(--font-mono); color: var(--muted); font-size: 0.85rem; }
 .history-ts { color: var(--dim); font-size: 0.8rem; white-space: nowrap; }
 .history-in  .history-dir, .history-in  .history-amount { color: var(--green); }
 .history-out .history-dir, .history-out .history-amount { color: var(--gold); }

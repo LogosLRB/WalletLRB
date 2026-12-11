@@ -5,11 +5,11 @@
 // buttons; the previous 5-second balance auto-poll was removed in
 // Sprint S5 to match v559's Активы panel behaviour.
 
-import { useEffect, useState } from "preact/hooks";
+import { useEffect, useRef, useState } from "preact/hooks";
 
 import { html } from "../htm.js";
 import { setRoute } from "../router.js";
-import { setAppState, useAppState } from "../state.js";
+import { getAppState, setAppState, useAppState } from "../state.js";
 import { ridFromSession } from "../app.js";
 import {
     Button,
@@ -41,6 +41,10 @@ export function Dashboard() {
     // ── History card state ───────────────────────────────────
     const [history, setHistory] = useState(null); // null = not-yet-loaded; []=empty
     const [histLoading, setHistLoading] = useState(false);
+    const [histCursor, setHistCursor] = useState(null);
+    const historySnapshot = useRef(null);
+    const [histLegacy, setHistLegacy] = useState(false);
+    const historyRequest = useRef(0);
     const [histErr, setHistErr] = useState(null);
     const [histExpandedTxid, setHistExpandedTxid] = useState(null);
 
@@ -78,18 +82,46 @@ export function Dashboard() {
         }
     }
 
-    async function refreshHistory() {
+    async function refreshHistory(cursor = null) {
         if (!app.chain || !rid) return;
+        const id = ++historyRequest.current;
+        const current = () => historyRequest.current === id &&
+            getAppState().session === app.session && getAppState().chain === app.chain;
         setHistLoading(true);
         setHistErr(null);
+        if (!cursor) {
+            historySnapshot.current = null;
+            setHistory(null);
+            setHistCursor(null);
+            setHistLegacy(false);
+        }
         try {
-            const items = await app.chain.history(rid, { limit: 20 });
-            setHistory(Array.isArray(items) ? items : []);
+            const page = await app.chain.finalizedHistory(rid, { limit: 50, cursor });
+            if (!current()) return;
+            const snapshot = `${page.snapshot_height}:${page.snapshot_hash}`;
+            if (cursor && historySnapshot.current !== snapshot) {
+                throw new Error("Снимок истории изменился. Обновите историю.");
+            }
+            historySnapshot.current = snapshot;
+            setHistory((previous) => cursor ? [...(previous ?? []), ...page.items] : page.items);
+            setHistCursor(page.next_cursor);
         } catch (e) {
-            setHistory([]);
-            setHistErr(e?.message ?? String(e));
+            if (!current()) return;
+            if (!cursor && (e.status === 404 || e.status === 405)) {
+                try {
+                    const items = await app.chain.history(rid, { limit: 20 });
+                    if (current()) {
+                        setHistory(Array.isArray(items) ? items : []);
+                        setHistLegacy(true);
+                    }
+                } catch (legacyError) {
+                    if (current()) setHistErr(legacyError?.message ?? String(legacyError));
+                }
+            } else {
+                setHistErr(e?.message ?? String(e));
+            }
         } finally {
-            setHistLoading(false);
+            if (current()) setHistLoading(false);
         }
     }
 
@@ -99,6 +131,7 @@ export function Dashboard() {
         refreshLgn();
         refreshExternal();
         refreshHistory();
+        return () => { historyRequest.current += 1; };
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [app.chain, rid]);
 
@@ -182,12 +215,13 @@ export function Dashboard() {
             ${histErr
                 ? html`<${Notice} kind="error">${histErr}<//>`
                 : null}
+            ${histLegacy ? html`<${Notice} kind="warn">Узел отдаёт только последние записи без признака полной истории.<//>` : null}
             ${!histErr && history != null && history.length === 0
                 ? html`<p class="muted">История пуста</p>`
                 : null}
             ${history != null && history.length > 0
                 ? html`<ul class="history-list">
-                    ${history.slice(0, 20).map((it) => {
+                    ${history.map((it) => {
                         const dir = classifyHistoryDirection(it, rid);
                         const isExpanded = histExpandedTxid === it.txid;
                         const counter = dir === "in" ? it.from : it.to;
@@ -201,7 +235,7 @@ export function Dashboard() {
                                     ${dir === "in" ? "← Входящие" : dir === "out" ? "→ Исходящие" : "·"}
                                 </span>
                                 <span class="history-amount">${formatLgn(it.amount)}</span>
-                                <span class="history-counter">${shortRid(counter, 6, 4)}</span>
+                                <span class="history-counter">${counter}</span>
                                 <span class="history-ts">${formatTsRu(it.ts)}</span>
                             </button>
                             ${isExpanded
@@ -209,8 +243,8 @@ export function Dashboard() {
                                     <${KvRow} label="txid" mono=${true} value=${it.txid} />
                                     <${KvRow} label="height" value=${it.height ?? "—"} />
                                     <${KvRow} label="nonce" value=${it.nonce ?? "—"} />
-                                    <${KvRow} label="from" mono=${true} value=${shortRid(it.from, 8, 6)} />
-                                    <${KvRow} label="to" mono=${true} value=${shortRid(it.to, 8, 6)} />
+                                    <${KvRow} label="from" mono=${true} value=${it.from} />
+                                    <${KvRow} label="to" mono=${true} value=${it.to} />
                                 </div>`
                                 : null}
                         </li>`;
@@ -218,9 +252,11 @@ export function Dashboard() {
                 </ul>`
                 : null}
             <div class="btn-stack" style="margin-top: var(--sp-3);">
-                <${Button} kind="secondary" busy=${histLoading} onClick=${refreshHistory}>
+                <${Button} kind="secondary" busy=${histLoading} onClick=${() => refreshHistory()}>
                     Обновить
                 <//>
+                ${histCursor && html`<${Button} kind="secondary" disabled=${histLoading}
+                    onClick=${() => refreshHistory(histCursor)}>Загрузить ещё<//>`}
             </div>
         <//>
 

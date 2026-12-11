@@ -17,6 +17,7 @@ import { asU64, asJsonU64 } from "./uint.js";
 // (anti-injection guard), so we never include it on the wire.
 
 import bs58 from "bs58";
+import { blake3 } from "@noble/hashes/blake3";
 import { ed25519 } from "@noble/curves/ed25519";
 
 import { canonicalForSigning, computeTxId, pqPkCommitment } from "./canonical.js";
@@ -324,6 +325,44 @@ export function hybridPaymentRid(edPublic, pqPublic) {
     payload.set(edPublic);
     payload.set(pqPkCommitment(pqPublic), 32);
     return "lrbpq1_" + bs58.encode(payload);
+}
+
+export const committedAddressPrefix = "lrbpq2_";
+const committedKeyContext = "LOGOS LRB payment keys v2 / genesis 0e8559787ca21cfff0b77a37ed0cbba2e771ce8ae22ea45ab6329a55b3ba4a84";
+const committedChecksumContext = "LOGOS LRB payment address checksum v2";
+
+export function committedPaymentRid(edPublic, pqPublic) {
+    if (!(edPublic instanceof Uint8Array) || edPublic.length !== 32 ||
+        !(pqPublic instanceof Uint8Array) || pqPublic.length !== 1952) {
+        throw new TypeError("Invalid hybrid public keys");
+    }
+    const keys = new Uint8Array(edPublic.length + pqPublic.length);
+    keys.set(edPublic);
+    keys.set(pqPublic, edPublic.length);
+    const commitment = blake3(keys, { context: committedKeyContext });
+    const data = new Uint8Array(36);
+    data.set(commitment);
+    data.set(blake3(commitment, { context: committedChecksumContext }).subarray(0, 4), 32);
+    return committedAddressPrefix + bs58.encode(data);
+}
+
+export function isCommittedPaymentRid(address) {
+    if (typeof address !== "string" || !/^lrbpq2_[1-9A-HJ-NP-Za-km-z]{36,50}$/.test(address)) return false;
+    const encoded = address.slice(committedAddressPrefix.length);
+    const data = bs58.decode(encoded);
+    if (data.length !== 36 || bs58.encode(data) !== encoded) return false;
+    const checksum = blake3(data.subarray(0, 32), { context: committedChecksumContext });
+    return data.subarray(32).every((byte, index) => byte === checksum[index]);
+}
+
+/** Experimental direct transfer body for POST /submit_tx_full. */
+export function signCommittedPayment(fields) {
+    const { from, ed25519Seed, mlDsaPk, mlDsaSk } = fields;
+    const edPublic = ed25519.getPublicKey(ed25519Seed);
+    if (!(mlDsaSk instanceof Uint8Array) || committedPaymentRid(edPublic, mlDsaPk) !== from) {
+        throw new Error("Keys do not match the committed payment address");
+    }
+    return { ...signLgnTransferV559(fields), ed_pk_hex: bytesToHex(edPublic) };
 }
 
 export function isHybridPaymentRid(value) {

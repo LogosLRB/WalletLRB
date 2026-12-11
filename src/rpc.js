@@ -145,6 +145,19 @@ export class ChainClient {
         return await this.#getJson(path);
     }
 
+    async finalizedHistory(rid, { limit = 50, cursor } = {}) {
+        if (typeof rid !== "string" || !rid) throw new TypeError("History requires a RID");
+        const query = new URLSearchParams({ limit: String(limit) });
+        if (cursor != null) query.set("cursor", cursor);
+        const page = await this.#getJson(`/archive/finalized/history/${encodeURIComponent(rid)}?${query}`);
+        if (!Array.isArray(page?.items) || !Number.isSafeInteger(page.snapshot_height) ||
+            page.snapshot_height < 1 || !/^[a-f0-9]{64}$/.test(page.snapshot_hash) || typeof page.has_more !== "boolean" ||
+            (page.has_more ? typeof page.next_cursor !== "string" || !page.next_cursor : page.next_cursor !== null)) {
+            throw new RpcParseError(new Error("Invalid finalized history page"), page);
+        }
+        return page;
+    }
+
     /**
      * POST /registry/publish — flat Tx → { ok, txid?, info }.
      * The chain deserializes the body directly into `Tx`, so we send the

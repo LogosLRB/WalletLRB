@@ -31,7 +31,7 @@ import { SYSTEM_REGISTRY_RID } from "../src/registry_flow.js";
 // Helper binary path — built by `cargo build --example canonical_helper --release`
 // at the workspace root. The wallet's cwd at test time is
 // .../source-workspace/www/wallet-v560 → 2 levels up to source-workspace.
-const HELPER = path.resolve(
+const HELPER = process.env.LRB_CANONICAL_HELPER ?? path.resolve(
     process.cwd(),
     "..",
     "..",
