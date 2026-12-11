@@ -1,3 +1,4 @@
+import { asU64, asJsonU64 } from "./uint.js";
 // Tx struct + hybrid signer.
 //
 // Mirrors the Rust serde shape of `lrb_core::types::Tx` exactly so a Tx
@@ -18,7 +19,7 @@
 import bs58 from "bs58";
 import { ed25519 } from "@noble/curves/ed25519";
 
-import { canonicalForSigning, computeTxId } from "./canonical.js";
+import { canonicalForSigning, computeTxId, pqPkCommitment } from "./canonical.js";
 import { sign as edSign } from "./crypto/ed25519.js";
 import { sign as mlDsaSign } from "./crypto/ml_dsa.js";
 
@@ -35,11 +36,11 @@ export function buildTx(fields) {
         id: "",
         from: required(fields, "from"),
         to: required(fields, "to"),
-        amount: BigInt(fields.amount ?? 0),
-        nonce: BigInt(fields.nonce ?? 0),
+        amount: asU64(fields.amount ?? 0),
+        nonce: asU64(fields.nonce ?? 0),
         public_key: asArray(required(fields, "public_key"), "public_key"),
         signature: [],
-        fee: BigInt(fields.fee ?? 0),
+        fee: asU64(fields.fee ?? 0),
         pq_public_key: bytesToHexOrEmpty(fields.pq_public_key),
         pq_signature: "",
     };
@@ -104,11 +105,11 @@ export function txToWireJson(tx) {
         id: tx.id,
         from: tx.from,
         to: tx.to,
-        amount: bigIntToNumber(tx.amount),
-        nonce: bigIntToNumber(tx.nonce),
+        amount: asJsonU64(tx.amount),
+        nonce: asJsonU64(tx.nonce),
         public_key: tx.public_key,
         signature: tx.signature,
-        fee: bigIntToNumber(tx.fee ?? 0n),
+        fee: asJsonU64(tx.fee ?? 0n),
         pq_public_key: tx.pq_public_key ?? "",
         pq_signature: tx.pq_signature ?? "",
     };
@@ -144,17 +145,6 @@ function bytesToHexOrEmpty(v) {
     if (v == null) return "";
     if (typeof v === "string") return v;
     return bytesToHex(v);
-}
-
-function bigIntToNumber(b) {
-    if (typeof b === "number") return b;
-    if (typeof b === "bigint") {
-        if (b > BigInt(Number.MAX_SAFE_INTEGER)) {
-            throw new RangeError("BigInt exceeds Number.MAX_SAFE_INTEGER for JSON serialisation");
-        }
-        return Number(b);
-    }
-    return 0;
 }
 
 /**
@@ -209,17 +199,21 @@ function payloadToWire(payload) {
             identity: identityToWire(payload.identity),
         };
     }
+    if (payload.kind === "AddPqPubkey") {
+        return { kind: payload.kind, pq_pubkey: bytesToHexOrEmpty(payload.pq_pubkey) };
+    }
     throw new TypeError(`unknown payload kind: ${payload.kind}`);
 }
 
 function identityToWire(id) {
     const out = {
         version: id.version,
+        ...(id.spend_pub ? { spend_pub: bytesToHexOrEmpty(id.spend_pub) } : {}),
         mode: id.mode, // "Stealth" | "Transparent" — serde tag for Rust enum
         scan_pub_x25519: bytesToHex(id.scan_pub_x25519),
         scan_pub_mlkem: bytesToHex(id.scan_pub_mlkem),
-        registered_at_block: bigIntToNumber(id.registered_at_block ?? 0),
-        registered_at_unix: bigIntToNumber(id.registered_at_unix ?? 0),
+        registered_at_block: asJsonU64(id.registered_at_block ?? 0),
+        registered_at_unix: asJsonU64(id.registered_at_unix ?? 0),
     };
     if (id.transparent_scan_sk_x25519 != null) {
         out.transparent_scan_sk_x25519 = bytesToHex(id.transparent_scan_sk_x25519);
@@ -267,7 +261,7 @@ function identityToWire(id) {
  */
 export function signLgnTransferV559({
     from, to, amount, nonce, fee,
-    ed25519Seed, mlDsaPk, mlDsaSk,
+    ed25519Seed, signMessage, mlDsaPk, mlDsaSk,
 }) {
     if (typeof from !== "string" || from.length === 0) {
         throw new TypeError("signLgnTransferV559: from must be a non-empty rid string");
@@ -275,11 +269,15 @@ export function signLgnTransferV559({
     if (typeof to !== "string" || to.length === 0) {
         throw new TypeError("signLgnTransferV559: to must be a non-empty rid string");
     }
-    if (!(ed25519Seed instanceof Uint8Array) || ed25519Seed.length !== 32) {
+    if (!signMessage && (!(ed25519Seed instanceof Uint8Array) || ed25519Seed.length !== 32)) {
         throw new TypeError("signLgnTransferV559: ed25519Seed must be Uint8Array(32)");
     }
 
     const wantPq = mlDsaPk instanceof Uint8Array && mlDsaSk instanceof Uint8Array;
+    if (from.startsWith("lrbpq1_") && (!wantPq || !ed25519Seed ||
+        hybridPaymentRid(ed25519.getPublicKey(ed25519Seed), mlDsaPk) !== from)) {
+        throw new Error("Keys do not match the hybrid payment address");
+    }
     const pqPkBytes = wantPq ? mlDsaPk : new Uint8Array();
 
     // Canonical-view shape for canonicalForSigning (no stealth_meta,
@@ -287,14 +285,14 @@ export function signLgnTransferV559({
     const view = {
         from,
         to,
-        amount: BigInt(amount),
-        nonce: BigInt(nonce),
-        fee: BigInt(fee ?? 0),
+        amount: asJsonU64(amount),
+        nonce: asJsonU64(nonce),
+        fee: asJsonU64(fee ?? 0),
         pq_public_key: pqPkBytes,
     };
     const msg = canonicalForSigning(view); // 32-byte SHA-256 digest
 
-    const edSig = edSign(msg, ed25519Seed); // 64 bytes
+    const edSig = signMessage ? signMessage(msg) : edSign(msg, ed25519Seed); // 64 bytes
     const sigHex = bytesToHex(edSig);
 
     let pqPkHex = "";
@@ -308,9 +306,9 @@ export function signLgnTransferV559({
     return {
         from,
         to,
-        amount: bigIntToNumber(BigInt(amount)),
-        nonce: bigIntToNumber(BigInt(nonce)),
-        fee: bigIntToNumber(BigInt(fee ?? 0)),
+        amount: asJsonU64(amount),
+        nonce: asJsonU64(nonce),
+        fee: asJsonU64(fee ?? 0),
         memo: null,
         sig_hex: sigHex,
         pq_pk_hex: pqPkHex,
@@ -318,11 +316,21 @@ export function signLgnTransferV559({
     };
 }
 
-/**
- * Convenience: derive base58 RID from a 32-byte Ed25519 public key.
- * `ed25519-dalek` and `@noble/curves/ed25519` produce the same 32 bytes
- * for the same seed; this just wraps the bs58 encode.
- */
+/** Payment address for an immutable Ed25519 and ML-DSA-65 key pair. */
+export function hybridPaymentRid(edPublic, pqPublic) {
+    if (!(edPublic instanceof Uint8Array) || edPublic.length !== 32 ||
+        !(pqPublic instanceof Uint8Array) || pqPublic.length !== 1952) throw new TypeError("Invalid hybrid public keys");
+    const payload = new Uint8Array(64);
+    payload.set(edPublic);
+    payload.set(pqPkCommitment(pqPublic), 32);
+    return "lrbpq1_" + bs58.encode(payload);
+}
+
+export function isHybridPaymentRid(value) {
+    if (typeof value !== "string" || !/^lrbpq1_[1-9A-HJ-NP-Za-km-z]{64,88}$/.test(value)) return false;
+    try { return bs58.decode(value.slice(7)).length === 64; } catch { return false; }
+}
+
 export function ridFromEd25519Pub(pub32) {
     if (!(pub32 instanceof Uint8Array) || pub32.length !== 32) {
         throw new TypeError("pub32 must be Uint8Array(32)");

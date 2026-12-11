@@ -1,9 +1,13 @@
+import { matchChatKeys, readPrivateChatKeys, UnsafeChatKeys } from "./registry_keys.js";
 // src/messenger/index.js — public messenger API
 // ──────────────────────────────────────────────────────────────────────
 // Combines sealed messages + mailbox client + contacts.
 // UI imports from here only.
 
 import bs58 from "bs58";
+import { withInbox } from "./contacts.js";
+import { sha256 } from "@noble/hashes/sha256";
+import { bytesToHex } from "@noble/hashes/utils";
 
 import {
     sealMessage, openMessage, derivePairSharedSecret,
@@ -23,7 +27,7 @@ import {
     fetchContactKeysFromRegistry,
     fetchContactMldsaPub,
     contactFingerprint, contactFingerprintRaw,
-    setStorageKey, clearStorageKey, warmupCache,
+    setStorageKey, clearStorageKey as lockStorage, warmupCache,
     getRatchetStateJson, saveRatchetStateJson, clearRatchetState,
     isDrEnabled, setDrEnabled,
 } from "./contacts.js";
@@ -36,6 +40,11 @@ import { createPowPrecomputer } from "./pow_precompute.js";
 
 // Module-scoped PoW pre-computer. Started lazily on first sendMessage.
 let _powPre = null;
+export function clearStorageKey() {
+    _powPre?.stop();
+    _powPre = null;
+    lockStorage();
+}
 function _getPowPre() {
     if (_powPre) return _powPre;
     _powPre = createPowPrecomputer();
@@ -54,13 +63,8 @@ export function powPrecomputeStatus() {
 function _mldsaPubBytesFromContact(c) {
     if (!c?.mldsa_pub_hex) return null;
     const s = c.mldsa_pub_hex;
-    if (typeof s !== "string" || s.length !== 1952 * 2) return null;
-    const out = new Uint8Array(s.length / 2);
-    for (let i = 0; i < out.length; i++) {
-        const v = parseInt(s.substr(i * 2, 2), 16);
-        if (Number.isNaN(v)) return null;
-        out[i] = v;
-    }
+    if (typeof s !== "string" || s.length !== 3904 || !/^[0-9a-f]+$/i.test(s)) return null;
+    const out = Uint8Array.from(s.match(/../g), byte => parseInt(byte, 16));
     return out;
 }
 
@@ -68,12 +72,12 @@ const STRICT_PQ_KEY = "logos.messenger.strict_pq.v1";
 /** Get current strict-PQ flag. When true, openMessage REJECTS messages from
  *  senders whose mldsa_pub is unknown (no fallback to Ed25519-only verify). */
 export function isStrictPq() {
-    try { return localStorage.getItem(STRICT_PQ_KEY) === "1"; } catch { return false; }
+    try { const value = localStorage.getItem(STRICT_PQ_KEY); return value !== "0"; } catch { return true; }
 }
 export function setStrictPq(on) {
     try {
         if (on) localStorage.setItem(STRICT_PQ_KEY, "1");
-        else localStorage.removeItem(STRICT_PQ_KEY);
+        else localStorage.setItem(STRICT_PQ_KEY, "0");
     } catch {}
 }
 
@@ -88,7 +92,7 @@ export {
     getLastSeen, setLastSeen, totalUnreadCount,
     clearAllMessengerData,
     contactFingerprint, contactFingerprintRaw,
-    setStorageKey, clearStorageKey, warmupCache,
+    setStorageKey, warmupCache,
     health, setEndpoint, getEndpoint, resetEndpoint, ENDPOINT_PRESETS,
     SEALED_MSG_OVERHEAD, PROTOCOL_VERSION, PROTOCOL_VERSION_V4, MAX_MESSAGE_BYTES,
     isDrEnabled, setDrEnabled, clearRatchetState,
@@ -118,21 +122,17 @@ export async function sendMessage(session, contact, plaintext, chain = null) {
                 setContactKeys(contact.rid, keys);
                 contact = { ...contact, ...keys };
             }
-        } catch { /* fall through to queue */ }
+        } catch (error) { if (error instanceof UnsafeChatKeys) throw error; }
     }
 
-    // Asynchronous-messenger contract: ALWAYS accept the message. If we can't
-    // deliver right now (no keys / network), enqueue locally — flushOutbox()
-    // will retry on every poll, including across browser sessions.
+    const owner = bs58.encode(session.secrets.ed25519Pub);
+    const entry = {id:bytesToHex(crypto.getRandomValues(new Uint8Array(16))),dir:"out",text:plaintext,
+        ts:Date.now(),status:"queued",wireVersion:isDrEnabled() ? 4 : 3};
+    await withInbox(owner, store => store.save(contact.rid,entry));
     if (!contact.x25519_pub || !contact.mlkem_pub) {
-        const entry = appendMessage(contact.rid, {
-            dir: "out", text: plaintext, ts: Date.now(),
-            status: "queued",
-        });
-        return { ok: true, queued: true, reason: "awaiting_recipient_keys", id: entry.id };
+        return {ok:true,queued:true,reason:"awaiting_recipient_keys",id:entry.id};
     }
-
-    return await _encryptAndDrop(session, contact, plaintext);
+    return _encryptAndDrop(session, contact, plaintext, entry.id, chain);
 }
 
 /**
@@ -157,7 +157,7 @@ function _getWorker() {
             const p = _pending.get(m.reqId);
             if (!p) return;
             _pending.delete(m.reqId);
-            if (m.ok) p.resolve({ ok: true, server: m.server });
+            if (m.ok) p.resolve(m.value);
             else p.reject(new Error(m.error || "worker error"));
         };
         _worker.onerror = (err) => {
@@ -171,100 +171,77 @@ function _getWorker() {
     return _worker;
 }
 
-async function _sealAndDropViaWorker(secrets, senderRid, recipientPub, recipientRidRaw, plaintext) {
-    // Try to grab a pre-computed PoW ticket — saves 200ms-5s on send.
-    let powTicket = null;
-    try {
-        const pre = _getPowPre();
-        powTicket = pre.takeTicket(recipientRidRaw);
-    } catch {}
-
-    const w = _getWorker();
-    if (!w) {
-        const text = new TextEncoder().encode(plaintext);
-        const wire = await sealMessage(secrets, senderRid, recipientPub, text);
-        const server = await dropFrame(recipientRidRaw, wire, powTicket ? { ticket: powTicket } : {});
-        return { ok: true, server };
-    }
+function workerRequest(worker, type, payload) {
     const reqId = _nextReqId++;
-    return new Promise((resolve, reject) => {
-        _pending.set(reqId, { resolve, reject });
-        const text = new TextEncoder().encode(plaintext);
-        w.postMessage({
-            type: "send", reqId,
-            payload: { secrets, senderRid, recipientPub, recipientRidRaw, plaintext: text, powTicket },
-        });
+    return new Promise((resolve,reject) => {
+        _pending.set(reqId, {resolve,reject});
+        try { worker.postMessage({reqId,type,payload}); }
+        catch (error) { _pending.delete(reqId); reject(error); }
     });
 }
 
-async function _encryptAndDrop(session, contact, plaintext, existingId = null) {
-    const senderRid = session.secrets.ed25519Pub;
-    const otherRidRaw = bs58.decode(contact.rid);
-    const recipientPub = {
-        x25519_pub: bs58.decode(contact.x25519_pub),
-        mlkem_pub: bs58.decode(contact.mlkem_pub),
-    };
-
-    // Double-Ratchet path (v4 wire) when globally enabled. Builds/loads per-contact
-    // state and produces wire v4 inline (Worker path is for v3 only — DR state
-    // must round-trip back to main thread for save).
-    if (isDrEnabled()) {
-        try {
-            let state;
-            const cached = getRatchetStateJson(contact.rid);
-            if (cached) {
-                state = drDeserialize(cached);
-            } else {
-                state = drInitState(
-                    session.secrets.x25519ScanSecret,
-                    session.secrets.x25519ScanPub,
-                    recipientPub.x25519_pub,
-                );
-            }
-            const step = ratchetEncryptStep(state);
-            const text = new TextEncoder().encode(plaintext);
-            const wire = await sealMessageV4(
-                session.secrets, senderRid, recipientPub.mlkem_pub, text, step,
-            );
-            const server = await dropFrame(otherRidRaw, wire);
-            saveRatchetStateJson(contact.rid, drSerialize(state));
-            if (existingId) {
-                updateMessageById(contact.rid, existingId, { status: "sent" });
-            } else {
-                appendMessage(contact.rid, {
-                    dir: "out", text: plaintext, ts: Date.now(), status: "sent",
-                });
-            }
-            return { ok: true, server };
-        } catch (e) {
-            // DR failure → fall through to v3 path so we don't lose the message.
-            if (existingId) updateMessageById(contact.rid, existingId, { status: "queued" });
-            else appendMessage(contact.rid, { dir: "out", text: plaintext, ts: Date.now(), status: "queued" });
-            return { ok: false, queued: true, error: e?.message ?? String(e) };
-        }
-    }
-
+async function _encryptAndDrop(session, contact, plaintext, id, chain) {
+    const owner = bs58.encode(session.secrets.ed25519Pub);
+    const recipient = bs58.decode(contact.rid);
+    const worker = _getWorker();
     try {
-        const res = await _sealAndDropViaWorker(
-            session.secrets, senderRid, recipientPub, otherRidRaw, plaintext,
-        );
-        if (existingId) {
-            updateMessageById(contact.rid, existingId, { status: "sent" });
-        } else {
-            appendMessage(contact.rid, {
-                dir: "out", text: plaintext, ts: Date.now(), status: "sent",
+        const [own, peer] = await Promise.all([readPrivateChatKeys(chain, owner), readPrivateChatKeys(chain, contact.rid)]);
+        matchChatKeys(own, bs58.encode(session.secrets.x25519ScanPub), bs58.encode(session.secrets.mlKemPk));
+        matchChatKeys(peer, contact.x25519_pub, contact.mlkem_pub);
+        const verifiedFor = bytesToHex(sha256(new TextEncoder().encode(JSON.stringify([owner,contact.rid,peer.x25519_pub,peer.mlkem_pub]))));
+        const prepared = await withInbox(owner, async store => {
+            const entry = (await store.history(contact.rid)).find(msg => msg.id === id);
+            if (!entry || entry.status !== "queued") return null;
+            if (entry.transportFrame) {
+                if (entry.verifiedFor !== verifiedFor) {
+                    throw new UnsafeChatKeys("Ключи старого конверта не подтверждены. Проверьте контакт перед новой отправкой.");
+                }
+                return entry.transportFrame;
+            }
+            const pub = {x25519_pub:bs58.decode(contact.x25519_pub),mlkem_pub:bs58.decode(contact.mlkem_pub)};
+            const text = new TextEncoder().encode(plaintext);
+            const version = entry.wireVersion ?? (isDrEnabled() ? 4 : 3);
+            let wire, nextRatchet;
+            if (version === 4) {
+                await store.refreshRatchet(contact.rid);
+                const cached = getRatchetStateJson(contact.rid);
+                const state = cached ? drDeserialize(cached) : drInitState(session.secrets.x25519ScanSecret,
+                    session.secrets.x25519ScanPub, pub.x25519_pub);
+                wire = await sealMessageV4(session.secrets,session.secrets.ed25519Pub,pub.mlkem_pub,text,ratchetEncryptStep(state));
+                nextRatchet = drSerialize(state);
+            } else if (version === 3) {
+                wire = worker ? await workerRequest(worker,"seal",{secrets:session.secrets,
+                    senderRid:session.secrets.ed25519Pub,recipientPub:pub,plaintext:text})
+                    : await sealMessage(session.secrets,session.secrets.ed25519Pub,pub,text);
+            } else {
+                throw new Error("Unsupported queued message version");
+            }
+            const encoded = btoa(String.fromCharCode(...wire));
+            await store.save(contact.rid,{...entry,transportFrame:encoded,wireVersion:version,verifiedFor},nextRatchet);
+            return encoded;
+        });
+        if (!prepared) return {ok:true,id};
+        const wire = Uint8Array.from(atob(prepared),char => char.charCodeAt(0));
+        const ticket = _powPre?.takeTicket(recipient);
+        const server = worker ? await workerRequest(worker,"drop",{recipient,wire,ticket,endpoint:getEndpoint()})
+            : await dropFrame(recipient,wire,ticket ? {ticket} : {});
+        if (server?.ok !== true) throw new Error("Delivery service did not confirm acceptance");
+        await withInbox(owner, async store => {
+            const entry = (await store.history(contact.rid)).find(msg => msg.id === id);
+            if (!entry || entry.status !== "queued") return;
+            const { transportFrame, ...sent } = entry;
+            await store.save(contact.rid,{...sent,status:"sent"});
+        });
+        return {ok:true,server,id};
+    } catch (error) {
+        if (error instanceof UnsafeChatKeys) {
+            await withInbox(owner, async store => {
+                const entry = (await store.history(contact.rid)).find(msg => msg.id === id);
+                if (entry?.status === "queued") await store.save(contact.rid, {...entry,status:"failed",error:error.message});
             });
+            return {ok:false,queued:false,id,error:error.message};
         }
-        return { ok: true, server: res.server };
-    } catch (e) {
-        if (existingId) {
-            updateMessageById(contact.rid, existingId, { status: "queued" });
-        } else {
-            appendMessage(contact.rid, {
-                dir: "out", text: plaintext, ts: Date.now(), status: "queued",
-            });
-        }
-        return { ok: false, queued: true, error: e?.message ?? String(e) };
+        return {ok:false,queued:true,id,error:error.message};
     }
 }
 
@@ -301,7 +278,12 @@ export async function flushOutbox(session, chain = null) {
                     setContactKeys(fresh.rid, keys);
                     fresh = { ...fresh, ...keys };
                 }
-            } catch { /* try again next tick */ }
+            } catch (error) {
+                if (error instanceof UnsafeChatKeys) {
+                    updateMessageById(fresh.rid, msg.id, {status:"failed", error:error.message});
+                    continue;
+                }
+            }
         }
         if (!fresh.x25519_pub || !fresh.mlkem_pub) {
             const retries = (msg.retries ?? 0) + 1;
@@ -313,11 +295,12 @@ export async function flushOutbox(session, chain = null) {
             continue;
         }
 
-        const res = await _encryptAndDrop(session, fresh, msg.text, msg.id);
+        const res = await _encryptAndDrop(session, fresh, msg.text, msg.id, chain);
         if (res.ok) {
             sent += 1;
             continue;
         }
+        if (res.queued === false) continue;
         const retries = (msg.retries ?? 0) + 1;
         if (retries >= MAX_QUEUE_RETRIES) {
             updateMessageById(fresh.rid, msg.id, { status: "failed", retries });
@@ -326,7 +309,7 @@ export async function flushOutbox(session, chain = null) {
         }
     }
 
-    return { tried, sent, still_queued: queued.length - sent };
+    return { tried, sent, still_queued: listQueuedMessages().length };
 }
 
 /**
@@ -337,12 +320,21 @@ export async function flushOutbox(session, chain = null) {
  */
 export async function pollAndDecrypt(session, chain = null) {
     if (!session?.secrets) throw new Error("locked: no session");
-    const myRid = session.secrets.ed25519Pub;
+    const pollEndpoint = getEndpoint();
 
-    // Opportunistic: refresh keys for any contact missing them. One try per poll.
-    // Cheap RPC call — silently fills in keys as soon as recipient publishes.
-    // Also refreshes mldsa_pub_hex (CRIT-3 workaround via messenger backend).
-    if (chain) {
+    let decoded = 0;
+    let failed = 0;
+    const ackList = [];
+
+    let frames;
+    try {
+        frames = await pollBatch(session.secrets, pollEndpoint);
+    } catch (e) {
+        return { decoded: 0, failed: 0, error: e?.message };
+    }
+
+    // Resolve missing sender keys only when a real envelope needs them.
+    if (chain && frames.some(frame => frame.payload && !frame.cover)) {
         for (const c of listContacts()) {
             const needScan = !c.x25519_pub || !c.mlkem_pub;
             const needPq   = !c.mldsa_pub_hex;
@@ -362,69 +354,20 @@ export async function pollAndDecrypt(session, chain = null) {
         }
     }
 
-    let decoded = 0;
-    let failed = 0;
-    const ackList = [];
-
-    let frames;
-    try {
-        frames = await pollBatch(myRid);
-    } catch (e) {
-        return { decoded: 0, failed: 0, error: e?.message };
-    }
-
     for (const f of frames) {
-        // v580.1 — server no longer emits `cover:true` (CF could distinguish).
-        // We treat EVERY frame as potentially real, attempt decrypt; failed
-        // decrypts are silently dropped + acked (so server can clean junk).
-        if (!f.payload) continue;
-        const r = await _processFrame(session, f);
-        if (r.opened) {
-            _markSeen(f.id);
-            const text = new TextDecoder().decode(r.opened.plaintext);
-            appendMessage(r.opened.contact.rid, {
-                dir: "in", text, ts: Date.now(), status: "delivered",
-            });
-            incrementUnread(r.opened.contact.rid);
-            _emitUpdate({ rid: r.opened.contact.rid, source: "poll" });
-            decoded += 1;
-        } else if (r.duplicate) {
-            // Already processed via WS — skip, no double-append.
-        } else {
-            failed += 1;
+        const result = await receiveFrame(session, f, "poll");
+        if (result.decoded) decoded++;
+        if (result.decoded || result.duplicate) {
+            ackList.push({ id: f.id, epoch: f.epoch, token: f.token });
+        } else if (f.payload) {
+            failed++;
         }
-        // Always ack — for decrypted frames clears them properly; for un-decodable
-        // (cover OR DoS junk), random-token ack is a server no-op (id won't match).
-        ackList.push({ id: f.id, epoch: f.epoch, token: f.token });
     }
 
     if (ackList.length > 0) {
-        try { await ackFrames(myRid, ackList); } catch { /* ignore */ }
+        try { await ackFrames(session.secrets, ackList, pollEndpoint); } catch { /* ignore */ }
     }
     return { decoded, failed };
-}
-
-// In-memory dedupe of recently-seen frame IDs. WS push + poll fallback can
-// race for the same frame (server sends via WS, but if our ack hasn't reached
-// server yet, the next poll_batch will return it again). Without this, the
-// frame would be appendMessage'd twice → duplicate in UI.
-const _seenFrameIds = new Set();
-const _SEEN_MAX = 5000;
-function _markSeen(id) {
-    if (!id) return;
-    _seenFrameIds.add(id);
-    if (_seenFrameIds.size > _SEEN_MAX) {
-        // Trim oldest 20% — JS Set preserves insertion order.
-        const drop = Math.floor(_SEEN_MAX * 0.2);
-        let i = 0;
-        for (const k of _seenFrameIds) {
-            if (i++ >= drop) break;
-            _seenFrameIds.delete(k);
-        }
-    }
-}
-function _alreadySeen(id) {
-    return id && _seenFrameIds.has(id);
 }
 
 /**
@@ -440,9 +383,8 @@ async function _yieldEvery(i, n = 8) {
     if (i > 0 && i % n === 0) await new Promise((r) => setTimeout(r, 0));
 }
 
-export async function _processFrame(session, f) {
+async function _processFrame(session, f, inbox) {
     if (!f?.payload) return { opened: null };
-    if (_alreadySeen(f.id)) return { opened: null, duplicate: true };
     try {
         const wireVer = f.payload[0];
         const contacts = listContacts();
@@ -460,9 +402,10 @@ export async function _processFrame(session, f) {
                 await _yieldEvery(i++);
                 if (!c.x25519_pub) continue;
                 const mldsaPubBytes = _mldsaPubBytesFromContact(c);
-                if (strict && !mldsaPubBytes) continue;
+                if ((strict || c.mldsa_pub_hex != null) && !mldsaPubBytes) continue;
                 const peerXPub = bs58.decode(c.x25519_pub);
                 let state;
+                await inbox.refreshRatchet(c.rid);
                 const cached = getRatchetStateJson(c.rid);
                 try {
                     state = cached ? drDeserialize(cached) : drInitState(
@@ -483,9 +426,8 @@ export async function _processFrame(session, f) {
                     );
                 } catch { continue; }
                 const senderRidB58 = bs58.encode(r.senderRid);
-                if (senderRidB58 === c.rid && r.sigOk) {
-                    saveRatchetStateJson(c.rid, drSerialize(stateClone));
-                    opened = { contact: c, plaintext: r.plaintext };
+                if (senderRidB58 === c.rid && r.sigOk && (!strict || r.pqSigOk === true)) {
+                    opened = { contact: c, plaintext: r.plaintext, nextRatchet: drSerialize(stateClone) };
                     break;
                 }
             }
@@ -496,7 +438,7 @@ export async function _processFrame(session, f) {
                 await _yieldEvery(i++);
                 if (!c.x25519_pub) continue;
                 const mldsaPubBytes = _mldsaPubBytesFromContact(c);
-                if (strict && !mldsaPubBytes) continue;
+                if ((strict || c.mldsa_pub_hex != null) && !mldsaPubBytes) continue;
                 try {
                     const candidateXPub = bs58.decode(c.x25519_pub);
                     const result = await openMessage(
@@ -509,7 +451,7 @@ export async function _processFrame(session, f) {
                         mldsaPubBytes,
                     );
                     const senderRidB58 = bs58.encode(result.senderRid);
-                    if (senderRidB58 === c.rid && result.sigOk) {
+                    if (senderRidB58 === c.rid && result.sigOk && (!strict || result.pqSigOk === true)) {
                         opened = { contact: c, plaintext: result.plaintext };
                         break;
                     }
@@ -532,19 +474,32 @@ export async function _processFrame(session, f) {
  * @returns {Promise<{decoded:boolean}>}
  */
 export async function ingestPushedFrame(session, f, ackFn) {
-    if (!session?.secrets) return { decoded: false };
-    const r = await _processFrame(session, f);
-    if (r.opened) {
-        _markSeen(f.id);   // commit dedupe ONLY after successful decrypt
-        const text = new TextDecoder().decode(r.opened.plaintext);
-        appendMessage(r.opened.contact.rid, {
-            dir: "in", text, ts: Date.now(), status: "delivered",
-        });
-        incrementUnread(r.opened.contact.rid);
-        _emitUpdate({ rid: r.opened.contact.rid, source: "ws" });
+    const result = await receiveFrame(session, f, "ws");
+    if (result.decoded || result.duplicate) {
+        try { await ackFn(f.id, f.epoch, f.token); } catch { /* retry on redelivery */ }
     }
-    try { ackFn(f.id, f.epoch, f.token); } catch {}
-    return { decoded: !!r.opened, duplicate: !!r.duplicate };
+    return result;
+}
+
+async function receiveFrame(session, frame, source) {
+    if (!session?.secrets || !frame?.payload?.length) return { decoded: false };
+    const owner = bs58.encode(session.secrets.ed25519Pub);
+    const digest = bytesToHex(sha256(frame.payload));
+    try {
+        return await withInbox(owner, async inbox => {
+            if (await inbox.seen(digest)) return { decoded: false, duplicate: true };
+            const { opened } = await _processFrame(session, frame, inbox);
+            if (!opened) return { decoded: false };
+            const rid = opened.contact.rid;
+            await inbox.save(rid, {id:digest,dir:"in",text:new TextDecoder().decode(opened.plaintext),
+                ts:Date.now(),status:"delivered"}, opened.nextRatchet, digest);
+            incrementUnread(rid);
+            _emitUpdate({ rid, source });
+            return { decoded: true };
+        });
+    } catch (error) {
+        return { decoded: false, error: error.message };
+    }
 }
 
 // ─── UI refresh notification ──────────────────────────────────────────

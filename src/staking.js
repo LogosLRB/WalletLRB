@@ -1,7 +1,8 @@
+import { asU64, asJsonU64 } from "./uint.js";
 // Staking module — Sprint S3 port of v559 modules/staking.js.
 //
 // Five chain endpoints (all Ed25519-only at the chain layer —
-// `verify_stake_sig_unified` in node/src/api/staking.rs explicitly
+// `verify_stake_sig_unified` in lrb_core/src/staking_gate/constants.rs explicitly
 // has no PQ check, so we never produce an ML-DSA sig here even when
 // the keystore exposes one):
 //
@@ -49,10 +50,10 @@ export const STAKE_ACTIONS = Object.freeze(["delegate", "undelegate", "claim", "
 
 /**
  * Blocks of cooldown between `undelegate` and `claim`. Mirrors
- * `UNDELEGATE_COOLDOWN_BLOCKS` in node/src/api/staking.rs. Used by
+ * `UNSTAKE_COOLDOWN_BLOCKS` in lrb_core/src/staking_gate/constants.rs. Used by
  * the UI to render the unlock-block hint per delegation.
  */
-export const STAKE_COOLDOWN_BLOCKS = 432;
+export const STAKE_COOLDOWN_BLOCKS = 6765;
 
 /** Wire sig version. v2 = replay-protected (action + stake_nonce). */
 export const STAKE_SIG_VERSION = "v2";
@@ -120,8 +121,8 @@ export function stakeCanonicalV2({ action, rid, validator, amount, stake_nonce }
     if (typeof validator !== "string" || validator.length === 0) {
         throw new TypeError("stakeCanonicalV2: validator required");
     }
-    const amountDecimal = BigInt(amount ?? 0).toString();
-    const nonceDecimal = BigInt(stake_nonce ?? 0).toString();
+    const amountDecimal = asU64(amount ?? 0).toString();
+    const nonceDecimal = asU64(stake_nonce ?? 0).toString();
     const msg = `LOGOS:STAKE:v2|${action}|${rid}|${validator}|${amountDecimal}|${nonceDecimal}`;
     return sha256(new TextEncoder().encode(msg));
 }
@@ -178,10 +179,11 @@ export function validateValidatorRid(validator) {
  * below codify each variant's amount semantics.
  */
 async function submitStakeAction(chain, session, { action, validator, amount }) {
+    const wireAmount = asJsonU64(amount ?? 0);
     validateValidatorRid(validator);
     const rid = sessionRid(session);
     const nonceResp = await chain.stakeNonce(rid);
-    const stake_nonce = Number(nonceResp?.next ?? 0);
+    const stake_nonce = asJsonU64(nonceResp?.next ?? 0);
     if (!Number.isFinite(stake_nonce) || stake_nonce <= 0) {
         throw new StakeError(
             `stakeNonce returned bad next=${nonceResp?.next}`,
@@ -189,13 +191,13 @@ async function submitStakeAction(chain, session, { action, validator, amount }) 
         );
     }
     const sig_hex = signStakeAction(
-        { action, rid, validator, amount, stake_nonce },
+        { action, rid, validator, amount: wireAmount, stake_nonce },
         session.secrets.ed25519Seed,
     );
     const body = {
         rid,
         validator,
-        amount: Number(BigInt(amount ?? 0)),
+        amount: wireAmount,
         sig_hex,
         version: STAKE_SIG_VERSION,
         stake_nonce,
@@ -241,7 +243,7 @@ async function submitStakeAction(chain, session, { action, validator, amount }) 
  * Returns `{ok: true, delegated, harvested}` from the chain.
  */
 export async function delegate(chain, session, { validator, amount_micro }) {
-    const amt = BigInt(amount_micro ?? 0);
+    const amt = asU64(amount_micro ?? 0);
     if (amt <= 0n) {
         throw new StakeError("delegate: amount must be > 0", "bad_amount");
     }
@@ -261,7 +263,7 @@ export async function undelegate(chain, session, { validator, amount_micro = 0 }
     return await submitStakeAction(chain, session, {
         action: "undelegate",
         validator,
-        amount: BigInt(amount_micro),
+        amount: asU64(amount_micro),
     });
 }
 

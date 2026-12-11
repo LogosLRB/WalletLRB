@@ -16,15 +16,15 @@
 // On success: TxidResultCard with copy-to-clipboard + Open-in-Explorer
 // link, mirroring v559's `#txidResult` block.
 
-import { useState } from "preact/hooks";
+import { useEffect, useState } from "preact/hooks";
 
 import { html } from "../htm.js";
 import { setAppState, useAppState } from "../state.js";
 import { ridFromSession } from "../app.js";
 import * as walletStore from "../../wallet_store.js";
 import { sendStealthValue, RecipientNotRegisteredError } from "../../stealth_send.js";
-import { signLgnTransferV559 } from "../../tx.js";
-import { FEE_TIERS, DEFAULT_FEE_TIER, feeForTier } from "../../fees.js";
+import { hybridPaymentRid, isHybridPaymentRid, signLgnTransferV559 } from "../../tx.js";
+import { FEE_TIERS, DEFAULT_FEE_TIER, feeForTier, transferDebit, deferredFeeFromRefusal } from "../../fees.js";
 import {
     Button,
     Card,
@@ -44,13 +44,26 @@ export function Send() {
     const [recipient, setRecipient] = useState("");
     const [amountLgn, setAmountLgn] = useState("");
     const [feeTier, setFeeTier] = useState(DEFAULT_FEE_TIER);
+    const [deferredOffer, setDeferredOffer] = useState(null);
     const [stealth, setStealth] = useState(false);
     const [busy, setBusy] = useState(false);
     const [err, setErr] = useState(null);
     const [okTxid, setOkTxid] = useState(null);
 
-    const balanceMicro = app.balance?.balance != null ? BigInt(app.balance.balance) : null;
-    const fromRid = app.session ? ridFromSession(app.session) : "";
+    const [useHybrid, setUseHybrid] = useState(false);
+    const [hybridBalance, setHybridBalance] = useState(null);
+    const enabled = app.head?.hybrid_payment_addresses === true;
+    const hybrid = useHybrid && enabled && Boolean(app.session?.secrets?.mlDsaPk);
+    const fromRid = hybrid ? hybridPaymentRid(app.session.secrets.ed25519Pub, app.session.secrets.mlDsaPk)
+        : app.session ? ridFromSession(app.session) : "";
+    const balance = hybrid ? (hybridBalance?.rid === fromRid ? hybridBalance : null) : app.balance;
+    const balanceMicro = balance?.balance != null ? BigInt(balance.balance) : null;
+    useEffect(() => {
+        let current = true;
+        if (hybrid) app.chain?.balance(fromRid).then(value => { if (current) setHybridBalance(value); })
+            .catch(() => { if (current) setHybridBalance(null); });
+        return () => { current = false; };
+    }, [hybrid, fromRid, app.chain, okTxid]);
 
     function parseLgnInput(s) {
         // "1" / "1.5" / ".25" → micro-LGN BigInt. Reject negatives,
@@ -77,6 +90,7 @@ export function Send() {
         setRecipient("");
         setAmountLgn("");
         setFeeTier(DEFAULT_FEE_TIER);
+        setDeferredOffer(null);
         setErr(null);
         setOkTxid(null);
     }
@@ -93,7 +107,7 @@ export function Send() {
             setErr("Ошибка: укажите адрес получателя.");
             return;
         }
-        if (!/^[1-9A-HJ-NP-Za-km-z]{32,64}$/.test(recipientTrim)) {
+        if (!/^[1-9A-HJ-NP-Za-km-z]{32,64}$/.test(recipientTrim) && !(enabled && !stealth && isHybridPaymentRid(recipientTrim))) {
             setErr("Ошибка: адрес получателя должен быть RID в формате base58.");
             return;
         }
@@ -102,8 +116,14 @@ export function Send() {
             setErr("Ошибка: сумма должна быть положительным числом (макс 6 знаков после точки).");
             return;
         }
-        const feeMicro = BigInt(feeForTier(feeTier));
-        if (balanceMicro != null && amount + feeMicro > balanceMicro) {
+        const quoted = deferredOffer?.rid === fromRid ? deferredOffer.fee : null;
+        if (feeTier === "deferred" && !quoted) {
+            setErr("Запросите актуальную комиссию для этого счёта.");
+            return;
+        }
+        const feeMicro = feeTier === "deferred" ? quoted : BigInt(feeForTier(feeTier));
+        const debit = transferDebit(amount, feeMicro);
+        if (balanceMicro != null && debit.total > balanceMicro) {
             setErr(`Ошибка: недостаточно средств. Доступно ${formatLgn(balanceMicro)}.`);
             return;
         }
@@ -116,6 +136,7 @@ export function Send() {
                 { label: "Отправитель", value: shortRid(fromRid, 10, 10), mono: true },
                 { label: "Получатель", value: recipientTrim, mono: true },
                 { label: "Сумма", value: formatLgn(amount) },
+                { label: "Всего к списанию", value: formatLgn(debit.total) },
                 { label: "Комиссия", value: `${formatLgn(feeMicro)} · ${feeTier}` },
             ],
             note: stealth ? "Stealth-отправка: получатель будет невидим в публичной истории." : null,
@@ -171,10 +192,16 @@ export function Send() {
             const ws = await walletStore.getState();
             setAppState({ walletState: ws });
             setOkTxid(txid);
+            setDeferredOffer(null);
+            setFeeTier(DEFAULT_FEE_TIER);
             setRecipient("");
             setAmountLgn("");
         } catch (e) {
-            if (e instanceof RecipientNotRegisteredError) {
+            const offer = deferredFeeFromRefusal(e?.body);
+            if (offer !== null) {
+                setDeferredOffer({ rid: fromRid, fee: offer });
+                setErr("Узел занят. Можно подождать или выбрать комиссию отложенной очереди и подписать перевод заново.");
+            } else if (e instanceof RecipientNotRegisteredError) {
                 setErr(
                     "Ошибка: получатель не опубликовал stealth-identity. Отправьте обычным переводом или попросите получателя зарегистрироваться.",
                 );
@@ -190,6 +217,9 @@ export function Send() {
         <${ScreenHeader} title="Отправить LGN" />
 
         <${Card}>
+            ${enabled && app.session?.secrets?.mlDsaPk && html`<label><input type="checkbox" checked=${hybrid}
+                disabled=${busy} onChange=${e => { setUseHybrid(e.target.checked); setStealth(false); setDeferredOffer(null); }} />
+                Отправить с гибридного счёта LGN</label>`}
             <p class="balance-line">
                 Доступно: <strong>${formatLgn(balanceMicro)}</strong>
             </p>
@@ -224,19 +254,24 @@ export function Send() {
                     />
                     <span>${t.label}</span>
                 </label>`)}
+                ${deferredOffer?.rid === fromRid && html`<label class="fee-tier-opt">
+                    <input type="radio" name="feeTier" value="deferred" checked=${feeTier === "deferred"}
+                        onChange=${() => setFeeTier("deferred")} />
+                    <span>Отложенная очередь · ${formatLgn(deferredOffer.fee)}</span>
+                </label>`}
             </div>
 
             <label class="toggle-row">
                 <input
                     type="checkbox"
-                    checked=${stealth}
+                    disabled=${hybrid || busy} checked=${stealth}
                     onChange=${(e) => setStealth(e.target.checked)}
                 />
                 <span>
                     <strong>Stealth-отправка</strong>
                     <small class="muted">
-                        Скрывает связь отправителя и получателя в блокчейне.
-                        Получатель должен опубликовать stealth-identity.
+                        В блоке видны адрес отправителя, сумма и одноразовый адрес получателя.
+                        Перед отправкой кошелёк передаёт RPC-серверу постоянный адрес получателя, чтобы получить его открытые ключи.
                     </small>
                 </span>
             </label>

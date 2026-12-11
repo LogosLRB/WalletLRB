@@ -10,12 +10,13 @@
 //
 // Wallet RID = messenger RID — same address for receiving LGN and chat.
 
+import { requiresMailboxBalance } from "../../messenger/mailbox.js";
 import { useEffect, useRef, useState } from "preact/hooks";
 
 import { html } from "../htm.js";
 import { setRoute } from "../router.js";
 import { useAppState } from "../state.js";
-import { ridFromSession } from "../app.js";
+import { registerMessengerKeys, ridFromSession } from "../app.js";
 import {
     Button, Card, KvRow, Notice, ScreenHeader, CopyPill, shortRid, formatTsRu,
 } from "../components.js";
@@ -48,6 +49,43 @@ function nextPollDelay(active) {
 const MIN_LGN_FOR_MESSENGER = 10000;   // 10K LGN
 const MIN_MICRO = BigInt(MIN_LGN_FOR_MESSENGER) * 1000000n;
 
+export function MessengerAccess({ready, onEnable}) {
+    const app = useAppState();
+    const [busy, setBusy] = useState(false);
+    const [error, setError] = useState(null);
+    const [historyRid, setHistoryRid] = useState("");
+    const contacts = ready ? messenger.listContacts() : [];
+    async function enable() {
+        setBusy(true);
+        setError(null);
+        try {
+            if (await requiresMailboxBalance()) {
+                const balance = await app.chain.balance(ridFromSession(app.session));
+                if (BigInt(balance.balance) < MIN_MICRO) throw new Error("Недостаточно LGN для доступа к этой службе доставки.");
+            }
+            await registerMessengerKeys(app.chain, app.session);
+            onEnable(app.session);
+        } catch (e) { setError(e.message); }
+        finally { setBusy(false); }
+    }
+    return html`<div class="screen-messenger">
+        ${ScreenHeader({title:"Включить чат"})}
+        <p>Чат использует RID кошелька. По этому адресу видны открытые ключи, регистрация и операции в эксплорере.
+        Сервер доставки видит RID получателя и время обращений. Публикация ключей остаётся в истории блокчейна.</p>
+        <p>Кнопка включает доставку до блокировки кошелька.</p>
+        ${error && Notice({kind:"error",children:error})}
+        <${Button} disabled=${!ready} busy=${busy} onClick=${enable}>Подтвердить ключи для доставки<//>
+        ${contacts.length > 0 && html`<details><summary>История на этом устройстве</summary>
+            <select aria-label="Контакт" value=${historyRid} onChange=${e => setHistoryRid(e.target.value)}>
+                <option value="">Выберите контакт</option>
+                ${contacts.map(c => html`<option value=${c.rid}>${c.nickname}</option>`)}
+            </select>
+            ${historyRid && messenger.listMessages(historyRid).map(m => html`<p>${m.dir === "out" ? "Вы" : "Собеседник"} · ${m.text}</p>`)}
+        </details>`}
+
+    </div>`;
+}
+
 export function Messenger() {
     const app = useAppState();
     const rid = app.session ? ridFromSession(app.session) : "";
@@ -64,13 +102,19 @@ export function Messenger() {
     // ─── Balance gate ──────────────────────────────────────────────
     const [balanceOk, setBalanceOk] = useState(null);   // null=checking, false=blocked, true=ok
     const [myBalanceLgn, setMyBalanceLgn] = useState(null);
+    const [balanceAttempt, retryBalance] = useState(0);
 
     // Check own balance on mount + whenever app.balance changes
     useEffect(() => {
         let cancelled = false;
+        setBalanceOk(null);
         (async () => {
             if (!app.chain || !rid) return;
             try {
+                if (!await requiresMailboxBalance()) {
+                    if (!cancelled) { setMyBalanceLgn(null); setBalanceOk(true); }
+                    return;
+                }
                 const r = await app.chain.balance(rid);
                 if (cancelled) return;
                 const micro = BigInt(r.balance ?? 0);
@@ -78,13 +122,12 @@ export function Messenger() {
                 setBalanceOk(micro >= MIN_MICRO);
             } catch {
                 if (!cancelled) {
-                    // Fail-open in UI — don't block on RPC blip; server will gate anyway
-                    setBalanceOk(true);
+                    setBalanceOk("unavailable");
                 }
             }
         })();
         return () => { cancelled = true; };
-    }, [app.chain, rid]);
+    }, [app.chain, rid, balanceAttempt]);
 
     const messagesEndRef = useRef(null);
 
@@ -218,12 +261,15 @@ export function Messenger() {
         try {
             // sendMessage always returns ok=true: either delivers or enqueues.
             const r = await messenger.sendMessage(app.session, contact, draft.trim(), app.chain);
+            if (!r.ok && !r.queued) throw new Error(r.error);
             setDraft("");
             reloadMessages();
             reloadContacts();
             if (r.queued) {
                 // Soft notice (not an error) — show that it'll auto-retry.
-                setPollStatus("🕐 в очереди — будет отправлено как только адресат опубликует ключи");
+                setPollStatus(r.reason === "awaiting_recipient_keys"
+                    ? "В очереди. Ожидаются ключи адресата."
+                    : "В очереди. Служба доставки не подтвердила приём.");
             }
         } catch (e) {
             setError(e?.message ?? String(e));
@@ -304,6 +350,12 @@ export function Messenger() {
             </div>
         `;
     }
+    if (balanceOk === "unavailable") {
+        return html`<div class="screen-messenger">
+            ${ScreenHeader({title:"Мессенджер",subtitle:"Не удалось проверить баланс"})}
+            <button onClick=${() => retryBalance(n => n + 1)}>Повторить проверку</button>
+        </div>`;
+    }
     if (balanceOk === false) {
         return html`
             <div class="screen-messenger">
@@ -337,27 +389,15 @@ export function Messenger() {
         <div class="screen-messenger">
             ${ScreenHeader({
                 title: "Мессенджер",
-                subtitle: `Защищённые сообщения • ваш баланс: ${myBalanceLgn} LGN ✓`,
+                subtitle: myBalanceLgn === null ? "Защищённые сообщения" : `Ваш баланс: ${myBalanceLgn} LGN`,
             })}
 
+            <p>Ключи доставки подтверждены.</p>
             <div class="messenger-status">
                 <span>Server: <b>${serverHealth ?? "..."}</b></span>
                 ${pollStatus && html`<span> • ${pollStatus}</span>`}
                 <span> • Мой адрес: <code>${shortRid(rid)}</code></span>
             </div>
-
-            ${app.walletState?.registryStatus === "publishing" && Notice({
-                kind: "info",
-                children: "Публикую твои ключи в блокчейн — после этого тебе смогут писать. (~5-15 сек)",
-            })}
-            ${app.walletState?.registryStatus === "publish_failed" && Notice({
-                kind: "warn",
-                children: html`
-                    Не удалось опубликовать ключи: <code>${app.walletState.registryError || "?"}</code>.
-                    Кошелёк автоматически попробует снова через минуту. Тебе можно писать, но
-                    адресат увидит ${'"в очереди"'} пока ключи не опубликуются.
-                `,
-            })}
 
             ${error && Notice({ kind: "error", children: error })}
 
@@ -437,7 +477,7 @@ export function Messenger() {
                                                 <div class="msg-meta">
                                                     <span class="msg-time">${timeStr}</span>
                                                     ${isOut && m.status === "queued" ? html` <span class="msg-tick" title="В очереди — будет доставлено как только сеть пропустит">🕐</span>` : ""}
-                                                    ${isOut && m.status === "failed" ? html` <span class="msg-tick" title="Ошибка">⚠</span>` : ""}
+                                                    ${isOut && m.status === "failed" ? html` <span class="msg-tick" title=${m.error || "Ошибка"}>⚠</span>` : ""}
                                                     ${isOut && m.status === "sent" ? html` <span class="msg-tick" title="Отправлено">✓</span>` : ""}
                                                     ${isOut && m.status === "delivered" ? html` <span class="msg-tick" title="Доставлено">✓✓</span>` : ""}
                                                 </div>

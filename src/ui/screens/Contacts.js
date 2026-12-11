@@ -12,7 +12,7 @@ import {
 } from "../components.js";
 import * as messenger from "../../messenger/index.js";
 
-export function Contacts() {
+export function Contacts({online}) {
     const app = useAppState();
     const [contacts, setContacts] = useState(() => messenger.listContacts());
     const [newRid, setNewRid] = useState("");
@@ -46,13 +46,17 @@ export function Contacts() {
         setBusy(true);
         try {
             messenger.addContact(rid, nick);
-            // Try to auto-fetch keys
+            if (!online) {
+                setOk("Контакт сохранён на устройстве. Проверка ключей доступна после включения чата.");
+                setNewRid(""); setNewNickname(""); reload();
+                return;
+            }
             const keys = await fetchKeysForContact(rid);
             if (keys && (keys.x25519_pub || keys.mlkem_pub)) {
                 messenger.setContactKeys(rid, keys);
                 setOk(`Добавлен '${nick}' ✓ можно писать`);
             } else {
-                setOk(`Добавлен '${nick}'. Ключи подгрузятся автоматически как только он откроет свой кошелёк — кошелёк публикует их сам при входе. После этого можно писать.`);
+                setOk(`Добавлен '${nick}'. Ключи появятся после регистрации адресатом в чате. После этого можно писать.`);
             }
             setNewRid(""); setNewNickname("");
             reload();
@@ -64,6 +68,7 @@ export function Contacts() {
     }
 
     async function handleRefresh(rid) {
+        if (!online) { setError("Включите чат для проверки ключей в сети."); return; }
         setError(null); setOk(null);
         setBusy(true);
         try {

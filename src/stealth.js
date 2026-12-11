@@ -40,6 +40,7 @@ import { blake3 } from "@noble/hashes/blake3";
 import { sha256 } from "@noble/hashes/sha2"; // pulled by other modules; keep dep tree warm
 import { ed25519, x25519 } from "@noble/curves/ed25519";
 import bs58 from "bs58";
+import { childPublicKey } from "./crypto/stealth_child.js";
 
 import * as mlKem from "./crypto/ml_kem.js";
 import {
@@ -194,7 +195,7 @@ export function hybridStealthSeed(x25519_shared, mlkem_ss, sigma) {
  *   stealth_rid: string,        // base58 of Ed25519 pubkey derived from seed
  *   ephemeral_x25519: Uint8Array, // 32 bytes, goes on Tx.stealth_meta.ephemeral_x25519
  *   mlkem_ct: Uint8Array,         // 1088 bytes, goes on Tx.stealth_meta.mlkem_ct
- *   spend_seed: Uint8Array,       // 32 bytes — sender drops; receiver derives via recover
+ *   version: 2,
  * }}
  */
 export function generateStealthOutput(recipient, sigma = DEFAULT_WALLET_STEALTH_SIGMA, opts = {}) {
@@ -224,15 +225,20 @@ export function generateStealthOutput(recipient, sigma = DEFAULT_WALLET_STEALTH_
     // 4. Derive the stealth seed via the protocol's mixing function.
     const seed = hybridStealthSeed(sharedDh, mlkemSs, sigma);
 
-    // 5. Stealth address = Ed25519 pubkey derived from seed.
-    const stealthPub = ed25519.getPublicKey(seed);
+    // 5. V2 derives the public child from the recipient spending root and hybrid chain secret.
+    const spending = asBytes(recipient.spend_pub, "spend_pub", 32);
+    const stealthPub = childPublicKey(spending, seed);
+    seed.fill(0);
+    sharedDh.fill(0);
+    mlkemSs.fill(0);
+    if (!opts.ephemeralX25519Sk) ephSk.fill(0);
     const stealthRid = bs58.encode(stealthPub);
 
     return {
         stealth_rid: stealthRid,
         ephemeral_x25519: ephPub,
         mlkem_ct: mlkemCt,
-        spend_seed: seed,
+        version: 2,
     };
 }
 
@@ -240,12 +246,9 @@ export function generateStealthOutput(recipient, sigma = DEFAULT_WALLET_STEALTH_
 
 /**
  * Try to recover the spend key for a stealth output addressed to us.
- * Mirrors `recover_stealth_spend_key_hybrid` at
- * lrb_core/src/stealth.rs:257-289.
- *
- * Returns `null` on no-match (the common case during scan). Returns
- * `{stealth_rid, spend_seed}` on a match — caller derives an Ed25519
- * keypair from `spend_seed` to spend the output.
+ * Returns null for a nonmatching output. V2 returns a chain secret
+ * after verifying the derived public child. Signing also requires the
+ * recipient's private spending root. Legacy V1 returns a spending seed.
  *
  * Implicit-rejection caveat: ML-KEM decapsulation NEVER throws on a
  * tampered ciphertext; it returns a deterministic "fake" shared secret.
@@ -260,7 +263,9 @@ export function generateStealthOutput(recipient, sigma = DEFAULT_WALLET_STEALTH_
  * @param {Uint8Array | string} args.mlkem_ct         - 1088 bytes (from Tx.stealth_meta)
  * @param {string} [args.sigma=""]
  * @param {string} args.candidate_rid - tx.to as base58
- * @returns {{stealth_rid: string, spend_seed: Uint8Array} | null}
+ * @param {1|2} [args.version=1]
+ * @param {Uint8Array | string} [args.spend_pub] - V2 spending root public key
+ * @returns {{stealth_rid: string, chain_secret: Uint8Array} | {stealth_rid: string, spend_seed: Uint8Array} | null}
  */
 export function recoverStealthSpendKey(args) {
     if (args == null || typeof args !== "object") {
@@ -301,10 +306,28 @@ export function recoverStealthSpendKey(args) {
     }
 
     const seed = hybridStealthSeed(sharedDh, mlkemSs, args.sigma ?? DEFAULT_WALLET_STEALTH_SIGMA);
+    sharedDh.fill(0);
+    mlkemSs.fill(0);
+    if (args.version === 2) {
+        try {
+            const pub = childPublicKey(asBytes(args.spend_pub, "spend_pub", 32), seed);
+            const rid = bs58.encode(pub);
+            if (ctEqString(rid, args.candidate_rid)) return { stealth_rid: rid, chain_secret: seed };
+        } catch { /* Invalid public spending key cannot identify an output. */ }
+        seed.fill(0);
+        return null;
+    }
+    if ((args.version ?? 1) !== 1) {
+        seed.fill(0);
+        return null;
+    }
     const derivedPub = ed25519.getPublicKey(seed);
     const derivedRid = bs58.encode(derivedPub);
 
-    if (!ctEqString(derivedRid, args.candidate_rid)) return null;
+    if (!ctEqString(derivedRid, args.candidate_rid)) {
+        seed.fill(0);
+        return null;
+    }
 
     return { stealth_rid: derivedRid, spend_seed: seed };
 }

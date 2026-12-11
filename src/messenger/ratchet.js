@@ -1,9 +1,7 @@
 // src/messenger/ratchet.js — Signal-style Double Ratchet for Logos messenger
 // ──────────────────────────────────────────────────────────────────────
-// Provides Perfect Forward Secrecy AND Post-Compromise Security:
-//   - PFS: leaking current state never reveals past message keys (one-way KDF chain)
-//   - PCS: after one round-trip the chain RE-keys via fresh DH, so a one-time
-//     state leak heals on the next round-trip
+// Consumed chain keys are replaced at each step. Recovery after a state leak
+// depends on later fresh DH inputs and on which long-term secrets were exposed.
 //
 // State per contact is persisted (encrypted) in localStorage by
 // contacts.js. This module is pure and stateless — caller passes state in,
@@ -52,7 +50,7 @@ function hex(u8) {
 }
 
 function unhex(s) {
-    if (typeof s !== "string" || s.length % 2 !== 0) throw new Error("bad hex");
+    if (typeof s !== "string" || !/^(?:[0-9a-f]{2})+$/i.test(s)) throw new Error("bad hex");
     const out = new Uint8Array(s.length / 2);
     for (let i = 0; i < out.length; i++) {
         const v = parseInt(s.substr(i * 2, 2), 16);
@@ -144,6 +142,11 @@ function takeSkipped(state, dhPubHex, n) {
  * @returns {{ mk: Uint8Array, header: { dhs_pub: Uint8Array, pn: number, ns: number } }}
  */
 export function ratchetEncryptStep(state) {
+    requireRatchetCounter(state.ns);
+    requireRatchetCounter(state.pn);
+    if (state.cks !== null && state.ns === 0xffffffff) {
+        throw new RangeError("ratchet: sending chain exhausted; a fresh peer DH step is required");
+    }
     if (state.cks === null) {
         // First send in this direction — run sending DH ratchet.
         _sendingDhRatchet(state);
@@ -191,6 +194,8 @@ export function ratchetDecryptStep(state, header) {
     if (!(header.dhs_pub instanceof Uint8Array) || header.dhs_pub.length !== 32) {
         throw new TypeError("header.dhs_pub must be Uint8Array(32)");
     }
+    requireRatchetCounter(header.ns);
+    requireRatchetCounter(header.pn);
     const inDhPubHex = hex(header.dhs_pub);
 
     // 1. Try the skipped-keys cache first (handles out-of-order delivery).
@@ -199,7 +204,14 @@ export function ratchetDecryptStep(state, header) {
 
     // 2. If header.dhs_pub differs from current state.dhr_pub, run a receiving
     //    DH ratchet. This rolls the receiving chain.
-    if (inDhPubHex !== state.dhr_pub) {
+    const newChain = inDhPubHex !== state.dhr_pub;
+    if (!newChain && header.ns < state.nr) {
+        throw new Error("ratchet: message key already consumed or discarded");
+    }
+    if (newChain && header.ns > MAX_SKIP) {
+        throw new Error("ratchet: too many skipped keys");
+    }
+    if (newChain) {
         _skipKeysUntil(state, state.dhr_pub, header.pn);
         _receivingDhRatchet(state, header.dhs_pub);
     }
@@ -220,11 +232,10 @@ export function ratchetDecryptStep(state, header) {
 
 function _skipKeysUntil(state, dhPubHex, until) {
     if (state.ckr === null) return;
+    if (until - state.nr > MAX_SKIP) {
+        throw new Error("ratchet: too many skipped keys");
+    }
     while (state.nr < until) {
-        if (state.nr - 0 >= MAX_SKIP) {
-            // Drop — too many skips. Caller may rejet the message.
-            throw new Error("ratchet: too many skipped keys");
-        }
         const ck = unhex(state.ckr);
         const { mk, ck: ck_next } = kdfCk(ck);
         state.ckr = hex(ck_next);
@@ -252,6 +263,13 @@ function _receivingDhRatchet(state, newDhrPub) {
     state.ns = 0;
     state.dhs_priv = hex(newSk);
     state.dhs_pub  = hex(newPub);
+}
+
+export function requireRatchetCounter(value) {
+    if (!Number.isInteger(value) || value < 0 || value > 0xffffffff) {
+        throw new RangeError("ratchet: invalid message counter");
+    }
+    return value;
 }
 
 // ─── (De)serialization helpers ───────────────────────────────────────

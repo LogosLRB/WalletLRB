@@ -1,3 +1,4 @@
+import { asU64 } from "./uint.js";
 // Byte-exact JavaScript port of the Rust canonical_for_signing dispatcher.
 //
 // Source-of-truth references (verified by reading these files line-by-line
@@ -39,8 +40,7 @@ function u64BE(n) {
     // Match Rust `u64::to_be_bytes()`. We use BigInt to avoid 53-bit precision
     // issues for values > 2^53.
     const out = new Uint8Array(8);
-    let bn = BigInt(n);
-    if (bn < 0n) throw new RangeError("u64 must be non-negative");
+    let bn = asU64(n);
     for (let i = 7; i >= 0; i--) {
         out[i] = Number(bn & 0xffn);
         bn >>= 8n;
@@ -68,7 +68,12 @@ function concat(parts) {
 
 function asU8(v, name) {
     if (v instanceof Uint8Array) return v;
-    if (Array.isArray(v)) return new Uint8Array(v);
+    if (Array.isArray(v)) {
+        for (const byte of v) {
+            if (!Number.isInteger(byte) || byte < 0 || byte > 255) throw new TypeError(`${name} must contain bytes`);
+        }
+        return new Uint8Array(v);
+    }
     if (typeof v === "string") return hexToBytes(v);
     throw new TypeError(`${name} must be Uint8Array | number[] | hex string`);
 }
@@ -113,7 +118,8 @@ export function stealthIdentityCanonicalBytes(identity) {
     if (typeof identity !== "object" || identity === null) {
         throw new TypeError("identity must be an object");
     }
-    const version = identity.version & 0xff;
+    const version = identity.version;
+    if (version !== 1 && version !== 2) throw new RangeError("Unsupported Stealth version");
     let modeByte;
     if (identity.mode === "Stealth") modeByte = 0x00;
     else if (identity.mode === "Transparent") modeByte = 0x01;
@@ -130,9 +136,15 @@ export function stealthIdentityCanonicalBytes(identity) {
         );
     }
 
+    const spendingKey = identity.spend_pub == null ? null : asU8(identity.spend_pub, "spend_pub");
+    if (version === 2 ? spendingKey?.length !== 32 : spendingKey !== null) throw new TypeError("Invalid spending key for Stealth version");
+    const transparent = identity.mode === "Transparent";
+    if ((identity.transparent_scan_sk_x25519 != null) !== transparent ||
+            (identity.transparent_scan_sk_mlkem != null) !== transparent) throw new TypeError("Scan key disclosure does not match registry mode");
     const parts = [
         new Uint8Array([version]),
         new Uint8Array([modeByte]),
+        ...(spendingKey ? [spendingKey] : []),
         scanPubX25519,
         u32BE(scanPubMlkem.length),
         scanPubMlkem,
@@ -168,7 +180,8 @@ export function stealthMetaCanonicalRepr(meta) {
     if (typeof meta !== "object" || meta === null) {
         throw new TypeError("meta must be an object");
     }
-    const version = meta.version & 0xff;
+    const version = meta.version;
+    if (version !== 1 && version !== 2) throw new RangeError("Unsupported Stealth version");
     const eph = asU8(meta.ephemeral_x25519, "ephemeral_x25519");
     if (eph.length !== 32) throw new TypeError("ephemeral_x25519 must be 32 bytes");
     const ct = asU8(meta.mlkem_ct, "mlkem_ct");
@@ -189,6 +202,11 @@ export function txPayloadCanonicalRepr(payload) {
         const inner = stealthIdentityCanonicalBytes(payload.identity);
         return concat([new Uint8Array([0x01]), inner]);
     }
+    if (payload.kind === "AddPqPubkey") {
+        const key = asU8(payload.pq_pubkey, "pq_pubkey");
+        if (key.length !== 1952) throw new TypeError("expected an ML-DSA-65 public key");
+        return concat([new Uint8Array([0x02]), u32BE(key.length), key]);
+    }
     throw new TypeError(`unknown TxPayload kind: ${payload.kind}`);
 }
 
@@ -208,12 +226,12 @@ function v1Input(tx) {
         utf8("|"),
         u64BE(tx.nonce),
     ];
-    const fee = tx.fee ?? 0;
+    const fee = asU64(tx.fee ?? 0);
     // BigInt(0n) !== 0 is TRUE in JS (different types), so we coerce
     // before comparing — otherwise a sign-time path that holds fee as a
     // BigInt would emit the |fee| segment for fee=0 and disagree with
     // both Rust and the post-JSON-roundtrip view.
-    if (BigInt(fee) !== 0n) {
+    if (fee !== 0n) {
         parts.push(utf8("|fee|"));
         parts.push(u64BE(fee));
     }

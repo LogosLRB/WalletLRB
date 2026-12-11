@@ -2,7 +2,7 @@
 //
 // Five actions (v559 button labels, Russian):
 //   "Положить"              → delegate(amount > 0)
-//   "Снять (cooldown 432 блока)" → undelegate(amount, may be 0)
+//   "Снять (cooldown 6765 блоков)" → undelegate(amount, may be 0)
 //   "Забрать после cooldown"  → claim()
 //   "Собрать %"              → harvest()
 //   "Обновить"               → reload stakeMy()
@@ -179,7 +179,7 @@ export function Staking() {
             kind: "Подтвердите операцию",
             fields,
             note: undelegateZero
-                ? `Сумма не указана — снятие применится ко всей позиции (cooldown ${STAKE_COOLDOWN_BLOCKS} блока).`
+                ? `Сумма не указана — снятие применится ко всей позиции (cooldown ${STAKE_COOLDOWN_BLOCKS} блоков).`
                 : null,
             noteKind: "warn",
             confirmLabel: "Подтвердить",
@@ -224,7 +224,7 @@ export function Staking() {
             setOkMsg(
                 {
                     delegate: "Делегация открыта",
-                    undelegate: "Cooldown начат (432 блока)",
+                    undelegate: "Начался период разблокировки",
                     claim: "Стейк забран",
                     harvest: "Проценты собраны",
                 }[action] ?? "OK",
@@ -269,7 +269,7 @@ export function Staking() {
         <${Card}>
             <p class="muted small">
                 Положи LGN в делегацию — получай проценты. APY задаётся нодой
-                (LRB_STAKE_APY_BPS, default 5%). Cooldown при снятии — ${STAKE_COOLDOWN_BLOCKS} блока.
+                (LRB_STAKE_APY_BPS, default 5%). Cooldown при снятии — ${STAKE_COOLDOWN_BLOCKS} блоков.
             </p>
 
             <label class="field">
@@ -323,7 +323,7 @@ export function Staking() {
                     Положить
                 <//>
                 <${Button} kind="secondary" busy=${busy} onClick=${() => runAction("undelegate")}>
-                    Снять (cooldown ${STAKE_COOLDOWN_BLOCKS} блока)
+                    Снять (cooldown ${STAKE_COOLDOWN_BLOCKS} блоков)
                 <//>
                 <${Button} kind="secondary" busy=${busy} onClick=${() => runAction("claim")}>
                     Забрать после cooldown
@@ -354,7 +354,7 @@ export function Staking() {
                         const pending = rewardsMap.get(d.validator) ?? 0;
                         const state = d.undelegating
                             ? `в cooldown (unlock в блоке ${
-                                  (d.undelegate_height ?? 0) + STAKE_COOLDOWN_BLOCKS
+                                  d.unlock_at_height ?? ((d.undelegate_height ?? 0) + STAKE_COOLDOWN_BLOCKS)
                               })`
                             : "активна";
                         return html`<li class="activity">

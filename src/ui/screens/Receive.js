@@ -11,6 +11,7 @@ import { html } from "../htm.js";
 import { setAppState, useAppState } from "../state.js";
 import { ridFromSession } from "../app.js";
 import * as walletStore from "../../wallet_store.js";
+import { hybridPaymentRid } from "../../tx.js";
 import { publishStealthIdentity } from "../../registry_flow.js";
 import {
     Button,
@@ -40,7 +41,7 @@ export function Receive() {
                 const got = await app.chain.registryGet(rid);
                 if (cancelled) return;
                 const next = got
-                    ? { registryStatus: "registered", registryMode: got?.identity?.mode ?? null }
+                    ? { registryStatus: "registered", registryMode: (got.identity ?? got).mode ?? null }
                     : { registryStatus: "not_registered", registryMode: null };
                 await walletStore.update(next);
                 const ws = await walletStore.getState();
@@ -107,6 +108,12 @@ export function Receive() {
     return html`<div class="screen">
         <${ScreenHeader} title="Получить" />
 
+        ${app.head?.hybrid_payment_addresses === true && app.session?.secrets?.mlDsaPk && (() => {
+            const address = hybridPaymentRid(app.session.secrets.ed25519Pub, app.session.secrets.mlDsaPk);
+            return html`<${Card} title="Гибридный счёт LGN"><code class="rid-full">${address}</code>
+                <${CopyPill} text=${address} label="Скопировать гибридный адрес" />
+                <p>Прямые переводы LGN. Для расходования с первого поступления нужны обе подписи.</p><//>`;
+        })()}
         <${Card} title="Ваш адрес">
             <div class="rid-block">
                 <code class="rid-full">${rid}</code>
@@ -141,7 +148,7 @@ export function Receive() {
                     disabled=${status === "registered" || busy}
                 >
                     <option value="Stealth">Stealth (приватный — только вы сканируете)</option>
-                    <option value="Transparent">Прозрачный (любой может сканировать)</option>
+                    <option value="Transparent">Прозрачный (публикует секретные ключи сканирования, несовместим с чатом)</option>
                 </select>
             `} />
 

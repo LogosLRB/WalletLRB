@@ -6,7 +6,7 @@
 //       independently of staking.js via `shasum`:
 //         printf "LOGOS:STAKE:v2|delegate|TEST_RID|TEST_VALIDATOR|1000000|1" | sha256sum
 //   2.  stakeCanonicalV2 throws TypeError on an unknown action.
-//   3.  STAKE_COOLDOWN_BLOCKS pinned at 432 (chain constant; UI uses it).
+//   3.  STAKE_COOLDOWN_BLOCKS pinned at 6765 (chain constant; UI uses it).
 //   4.  signStakeAction returns deterministic 128-char hex (Ed25519,
 //       64-byte sig) and the signature verifies under the public key
 //       derived from the same seed.
@@ -128,8 +128,8 @@ describe("staking — canonical bytes v2", () => {
         ).toThrow(TypeError);
     });
 
-    it("STAKE_COOLDOWN_BLOCKS is pinned at 432 (chain constant)", () => {
-        expect(STAKE_COOLDOWN_BLOCKS).toBe(432);
+    it("STAKE_COOLDOWN_BLOCKS is pinned at 6765 (chain constant)", () => {
+        expect(STAKE_COOLDOWN_BLOCKS).toBe(6765);
         expect(STAKE_SIG_VERSION).toBe("v2");
         expect(STAKE_ACTIONS).toEqual(["delegate", "undelegate", "claim", "harvest"]);
     });
