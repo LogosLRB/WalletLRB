@@ -36,18 +36,21 @@ import { x25519 } from "@noble/curves/ed25519";
 import * as mlKem from "../src/crypto/ml_kem.js";
 import { generateStealthOutput } from "../src/stealth.js";
 import { scanBlock } from "../src/stealth_scan.js";
+import { spendingPublicKey } from "../src/crypto/stealth_child.js";
 
 function makeRecipient(tag) {
     const xSk = new Uint8Array(32).fill(tag);
     const xPub = x25519.getPublicKey(xSk);
     const kemSeed = new Uint8Array(64).fill(tag ^ 0x55);
     const { publicKey: kemPk, secretKey: kemSk } = mlKem.keygen(kemSeed);
+    const spend_pub = spendingPublicKey(new Uint8Array(32).fill(tag ^ 0x33));
     return {
+        spend_pub,
         scan_sk_x25519: xSk,
         scan_pub_x25519: xPub,
         scan_sk_mlkem: kemSk,
         scan_pub_mlkem: kemPk,
-        identity: { scan_pub_x25519: xPub, scan_pub_mlkem: kemPk },
+        identity: { scan_pub_x25519: xPub, scan_pub_mlkem: kemPk, spend_pub },
     };
 }
 
@@ -67,7 +70,7 @@ function buildBlock(nTotal, otherIdentity, mineIdentity) {
             amount: 1,
             nonce: i + 1,
             stealth_meta: {
-                version: 1,
+                version: out.version,
                 ephemeral_x25519: out.ephemeral_x25519,
                 mlkem_ct: out.mlkem_ct,
             },
@@ -82,7 +85,7 @@ function buildBlock(nTotal, otherIdentity, mineIdentity) {
         amount: 999_999,
         nonce: nTotal,
         stealth_meta: {
-            version: 1,
+            version: mine.version,
             ephemeral_x25519: mine.ephemeral_x25519,
             mlkem_ct: mine.mlkem_ct,
         },

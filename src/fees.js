@@ -1,3 +1,5 @@
+import { asU64 } from "./uint.js";
+
 // LGN transfer fee tiers — v559 parity.
 //
 // v559 emits these three exact priorities from its fee-tier radio
@@ -40,4 +42,25 @@ export function feeForTier(tier) {
         throw new Error(`fees: unknown tier id "${tier}"`);
     }
     return found.micro;
+}
+
+
+/** Wire fee 0 and positive fees below the floor reserve the same base fee. */
+export function transferDebit(amount, wireFee) {
+    const value = asU64(amount);
+    const requested = asU64(wireFee);
+    const fee = requested < BigInt(FEE_STANDARD) ? BigInt(FEE_STANDARD) : requested;
+    return { fee, total: value + fee };
+}
+
+export function deferredFeeFromRefusal(body) {
+    if (body?.ok !== false && body?.accepted !== false) return null;
+    const match = /^deferred minimum signed fee ([1-9]\d{0,19}) microLGN$/.exec(body?.info ?? "");
+    if (!match) return null;
+    try {
+        const fee = asU64(match[1]);
+        return fee >= BigInt(FEE_STANDARD) ? fee : null;
+    } catch {
+        return null;
+    }
 }

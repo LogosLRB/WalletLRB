@@ -34,6 +34,7 @@
 //   Kyber ciphertext (одноразовый, encapsulated to recipient pub)
 //   зашифрованный blob
 
+import { requireRatchetCounter } from "./ratchet.js";
 import { x25519 } from "@noble/curves/ed25519";
 import { ed25519 } from "@noble/curves/ed25519";
 import { ml_kem768 } from "@noble/post-quantum/ml-kem";
@@ -123,6 +124,12 @@ function deriveAeadKey(ephXSharedSecret, kemSharedSecret, pairSharedSecret) {
 // ─── v4 Double-Ratchet helpers ────────────────────────────────────────
 const DOMAIN_AEAD_V4 = new TextEncoder().encode("LOGOS:MSG:AEAD:v4");
 
+function encodeCounter(value) {
+    const bytes = new Uint8Array(4);
+    new DataView(bytes.buffer).setUint32(0, requireRatchetCounter(value), false);
+    return bytes;
+}
+
 function deriveAeadKeyV4(mkRatchet, kemSs) {
     const ikm = concatU8(DOMAIN_AEAD_V4, mkRatchet, kemSs);
     return blake3(ikm, { dkLen: 32 });
@@ -148,6 +155,7 @@ export async function sealMessageV4(senderSecrets, senderRid, recipientMlkemPub,
     if (!(mk instanceof Uint8Array) || mk.length !== 32) throw new TypeError("mk must be 32 bytes");
     if (!(header.dhs_pub instanceof Uint8Array) || header.dhs_pub.length !== 32) throw new TypeError("header.dhs_pub bad");
 
+    const pn = encodeCounter(header.pn), ns = encodeCounter(header.ns);
     const { cipherText: kemCt, sharedSecret: kemSs } = ml_kem768.encapsulate(recipientMlkemPub);
     const aeadKey = deriveAeadKeyV4(mk, kemSs);
 
@@ -166,10 +174,6 @@ export async function sealMessageV4(senderSecrets, senderRid, recipientMlkemPub,
 
     // Header on wire: ver | dhs_pub | kem_ct | pn(4) | ns(4) | nonce | AEAD(...)
     const verByte = new Uint8Array([PROTOCOL_VERSION_V4]);
-    const pn = new Uint8Array(4);
-    const ns = new Uint8Array(4);
-    new DataView(pn.buffer).setUint32(0, header.pn >>> 0, false);
-    new DataView(ns.buffer).setUint32(0, header.ns >>> 0, false);
 
     const aad = concatU8(verByte, header.dhs_pub, kemCt, pn, ns);
     const ctTag = await aesSeal(cryptoKey, nonce, inner, aad);
@@ -193,15 +197,12 @@ export async function sealMessageV4(senderSecrets, senderRid, recipientMlkemPub,
  * @param {Uint8Array} candidate_mldsa_pub
  */
 export async function openMessageV4(mk, header, kemCt, nonce, ctTag, myMlKemSk, candidate_mldsa_pub = null) {
+    const pn = encodeCounter(header.pn), ns = encodeCounter(header.ns);
     const kemSs = ml_kem768.decapsulate(kemCt, myMlKemSk);
     const aeadKey = deriveAeadKeyV4(mk, kemSs);
     const cryptoKey = await importAesKey(aeadKey);
 
     const verByte = new Uint8Array([PROTOCOL_VERSION_V4]);
-    const pn = new Uint8Array(4);
-    const ns = new Uint8Array(4);
-    new DataView(pn.buffer).setUint32(0, header.pn >>> 0, false);
-    new DataView(ns.buffer).setUint32(0, header.ns >>> 0, false);
     const aad = concatU8(verByte, header.dhs_pub, kemCt, pn, ns);
     const inner = await aesOpen(cryptoKey, nonce, ctTag, aad);
 
@@ -224,7 +225,8 @@ export async function openMessageV4(mk, header, kemCt, nonce, ctTag, myMlKemSk, 
     const sigBlob = concatU8(header.dhs_pub, kemCt, msgLenBE, messageBytes);
     const edOk = !!ed25519.verify(sigEd, sigBlob, senderRid);
     let pqSigOk = null;
-    if (candidate_mldsa_pub instanceof Uint8Array && candidate_mldsa_pub.length === MLDSA_PUB_LEN) {
+    if (candidate_mldsa_pub != null) {
+        if (!(candidate_mldsa_pub instanceof Uint8Array) || candidate_mldsa_pub.length !== MLDSA_PUB_LEN) throw new Error("Invalid ML-DSA-65 public key");
         try { pqSigOk = !!ml_dsa65.verify(candidate_mldsa_pub, sigBlob, sigMlDsa); }
         catch { pqSigOk = false; }
     }
@@ -415,7 +417,8 @@ export async function openMessage(myKeys, candidatePub_x25519, wireBytes, candid
 
     // CRIT-1: ML-DSA verify — only if we know the sender's mldsa_pub.
     let pqSigOk = null;
-    if (candidate_mldsa_pub instanceof Uint8Array && candidate_mldsa_pub.length === MLDSA_PUB_LEN) {
+    if (candidate_mldsa_pub != null) {
+        if (!(candidate_mldsa_pub instanceof Uint8Array) || candidate_mldsa_pub.length !== MLDSA_PUB_LEN) throw new Error("Invalid ML-DSA-65 public key");
         try {
             pqSigOk = !!ml_dsa65.verify(candidate_mldsa_pub, sigBlob, sigMlDsa);
         } catch {

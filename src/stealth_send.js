@@ -1,7 +1,7 @@
 // Sender-side stealth value-transfer flow.
 //
-// `sendStealthValue` is the wallet's "send LGN to a recipient privately"
-// entry point. It:
+// The payment publishes the sender, amount and a one-time destination.
+// The registry RPC receives the permanent recipient RID in the lookup URL.
 //
 //   1. Looks up the recipient's published `StealthIdentity` via
 //      `/registry/get/:rid` (registry was added in S0).
@@ -70,12 +70,11 @@ export class SubmitRefusedError extends StealthSendError {
  * @param {boolean}       [opts.hybrid=false]  — also produce ML-DSA-65 sig
  *   when the keystore has PQ keys
  * @param {string}        [opts.sigma=""]    — stealth seed sigma; default
- *   is the wallet's empty-string convention (see stealth.js header)
+ *   follows DEFAULT_WALLET_STEALTH_SIGMA (see stealth.js)
  * @returns {Promise<{
  *   txid: string,
  *   stealth_rid: string,
  *   stealth_meta: { ephemeral_x25519: Uint8Array, mlkem_ct: Uint8Array },
- *   spend_seed: Uint8Array,        // ← only useful for "send-to-self" tests
  * }>}
  */
 export async function sendStealthValue(chain, senderSecrets, opts) {
@@ -99,10 +98,11 @@ export async function sendStealthValue(chain, senderSecrets, opts) {
     }
     const identity = got.identity ?? got;
     if (
+        identity?.version !== 2 || !identity.spend_pub ||
         !identity?.scan_pub_x25519 ||
         !identity?.scan_pub_mlkem
     ) {
-        throw new InvalidIdentityError("missing scan_pub_x25519 or scan_pub_mlkem");
+        throw new InvalidIdentityError("recipient must publish a v2 spending and scanning identity");
     }
 
     // 2. Generate stealth output for recipient.
@@ -110,6 +110,7 @@ export async function sendStealthValue(chain, senderSecrets, opts) {
     try {
         stealth = generateStealthOutput(
             {
+                spend_pub: identity.spend_pub,
                 scan_pub_x25519: identity.scan_pub_x25519,
                 scan_pub_mlkem: identity.scan_pub_mlkem,
             },
@@ -133,7 +134,7 @@ export async function sendStealthValue(chain, senderSecrets, opts) {
         public_key: ed25519.getPublicKey(senderSecrets.ed25519Seed),
         fee,
         stealth_meta: {
-            version: 1,
+            version: 2,
             ephemeral_x25519: stealth.ephemeral_x25519,
             mlkem_ct: stealth.mlkem_ct,
         },
@@ -152,7 +153,12 @@ export async function sendStealthValue(chain, senderSecrets, opts) {
 
     // 6. Submit via S0.2 endpoint.
     const wire = txToWireJson(tx);
-    const resp = await chain.submitTxFull(wire);
+    const resp = await chain.submitTxFull({
+        from: wire.from, to: wire.to, amount: wire.amount, nonce: wire.nonce, fee: wire.fee,
+        sig_hex: Array.from(wire.signature, b => b.toString(16).padStart(2, "0")).join(""),
+        ...(wire.pq_public_key ? { pq_pk_hex: wire.pq_public_key, pq_sig_hex: wire.pq_signature } : {}),
+        stealth_meta: wire.stealth_meta,
+    });
     if (!resp?.ok) {
         throw new SubmitRefusedError(resp?.info ?? "(no info)", resp);
     }
@@ -164,6 +170,6 @@ export async function sendStealthValue(chain, senderSecrets, opts) {
             ephemeral_x25519: stealth.ephemeral_x25519,
             mlkem_ct: stealth.mlkem_ct,
         },
-        spend_seed: stealth.spend_seed,
+
     };
 }

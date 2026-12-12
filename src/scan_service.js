@@ -146,6 +146,8 @@ export function createScanService(args) {
                     if (blocks.length === 0) break;
                     for (const block of blocks) {
                         for (const recovered of scanBlock(block, secrets, sigma)) {
+                            recovered.spend_seed?.fill(0);
+                            recovered.chain_secret?.fill(0);
                             await appendList(
                                 "inbox",
                                 {
@@ -153,7 +155,7 @@ export function createScanService(args) {
                                     stealth_rid: recovered.stealth_rid,
                                     amount: recovered.amount,
                                     block_height: recovered.block_height,
-                                    spend_seed_hex: bytesToHex(recovered.spend_seed),
+                                    owner_rid: rid,
                                     recovered_at_unix: Math.floor(Date.now() / 1000),
                                     spent: false,
                                 },
@@ -237,11 +239,4 @@ export function createScanService(args) {
     }
 
     return { start, stop, runOnce, getStatus };
-}
-
-function bytesToHex(b) {
-    if (!(b instanceof Uint8Array)) return "";
-    let s = "";
-    for (let i = 0; i < b.length; i++) s += b[i].toString(16).padStart(2, "0");
-    return s;
 }

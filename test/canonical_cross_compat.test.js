@@ -25,13 +25,13 @@ import * as argon2 from "../src/crypto/argon2.js";
 import * as edWrap from "../src/crypto/ed25519.js";
 import * as mlDsaWrap from "../src/crypto/ml_dsa.js";
 import * as mlKemWrap from "../src/crypto/ml_kem.js";
-import { ed25519FromSeed } from "../src/tx.js";
+import { committedPaymentRid, ed25519FromSeed, signCommittedPayment } from "../src/tx.js";
 import { SYSTEM_REGISTRY_RID } from "../src/registry_flow.js";
 
 // Helper binary path — built by `cargo build --example canonical_helper --release`
 // at the workspace root. The wallet's cwd at test time is
 // .../source-workspace/www/wallet-v560 → 2 levels up to source-workspace.
-const HELPER = path.resolve(
+const HELPER = process.env.LRB_CANONICAL_HELPER ?? path.resolve(
     process.cwd(),
     "..",
     "..",
@@ -345,4 +345,25 @@ describe("cross-compat: SYSTEM_REGISTRY_RID", () => {
         const rustRid = runHelper(["system_registry_rid"]);
         expect(SYSTEM_REGISTRY_RID).toBe(rustRid);
     });
+});
+
+it.skipIf(!helperExists)("verifies both wallet signatures over the bound transfer in Rust", () => {
+    const keys = mlDsaWrap.keygen(new Uint8Array(32).fill(0x33));
+    const domain = "ab".repeat(32);
+    const from = committedPaymentRid(PUB_A, keys.publicKey);
+    const body = signCommittedPayment({
+        from, to: RID_B, amount: 5000n, nonce: 1n, fee: 0n,
+        ed25519Seed: ED_SEED_A, mlDsaPk: keys.publicKey, mlDsaSk: keys.secretKey,
+        networkDomain: domain,
+    });
+    const tx = {
+        ...legacyTx(5000, 1),
+        from,
+        network_domain: domain,
+        pq_public_key: body.pq_pk_hex,
+    };
+    const digest = helperCanonical(tx);
+    expect(digest).toBe(bytesToHex(canonicalForSigning(tx)));
+    expect(runHelper(["ed_verify", bytesToHex(PUB_A), digest, body.sig_hex])).toBe("OK");
+    expect(runHelper(["mldsa_verify", body.pq_pk_hex, digest, body.pq_sig_hex])).toBe("OK");
 });

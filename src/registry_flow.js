@@ -1,3 +1,4 @@
+import { asU64, asJsonU64 } from "./uint.js";
 // RegisterStealthIdentity end-to-end flow.
 //
 // Given an unlocked keystore (or equivalently — a `secrets` object
@@ -45,6 +46,8 @@ export const SYSTEM_REGISTRY_RID = bs58.encode(
  * them from `secrets.x25519ScanSecret` / `secrets.mlKemSk` when
  * `mode === "Transparent"`.
  */
+import { spendingPublicKey } from "./crypto/stealth_child.js";
+
 export function buildStealthIdentity(secrets, opts = {}) {
     if (!secrets?.x25519ScanPub || !secrets?.mlKemSk) {
         throw new TypeError("buildStealthIdentity: secrets missing scan keys");
@@ -69,7 +72,8 @@ export function buildStealthIdentity(secrets, opts = {}) {
 
     const mode = opts.mode ?? "Stealth";
     const identity = {
-        version: 1,
+        version: 2,
+        spend_pub: spendingPublicKey(secrets.ed25519Seed),
         mode,
         scan_pub_x25519: secrets.x25519ScanPub,
         scan_pub_mlkem: scanPubMlkem,
@@ -104,6 +108,8 @@ export function buildStealthIdentity(secrets, opts = {}) {
  * @param {number} [opts.pollDeadlineMs=30000]
  */
 export async function publishStealthIdentity(chain, secrets, opts = {}) {
+    const amount = asJsonU64(opts.amount ?? 0);
+    const fee = asJsonU64(opts.fee ?? 1000);
     if (!secrets?.ed25519Seed) {
         throw new TypeError("publishStealthIdentity: secrets.ed25519Seed required");
     }
@@ -123,13 +129,7 @@ export async function publishStealthIdentity(chain, secrets, opts = {}) {
     const mlDsaPk = hybrid ? opts.mlDsaPk : new Uint8Array();
 
     const balance = await chain.balance(fromRid);
-    const nextNonce = (Number(balance.nonce) || 0) + 1;
-    const amount = opts.amount ?? 0;
-    // Service Tx must pay at least tx_cost_micro fee (≈799 on testnet at writing
-    // time) or block production silently drops them. Messenger users already
-    // hold ≥10K LGN due to balance_gate, so 1000 micro (≈ 0.001 LGN) is fine.
-    const fee = opts.fee ?? 1000;
-
+    const nextNonce = asJsonU64(asU64(balance.nonce) + 1n);
     // ── Canonical signing view ─────────────────────────────────
     // The chain verifies the signature over `canonical_for_signing(tx)`
     // which (for a Tx with payload) hashes:
@@ -165,6 +165,7 @@ export async function publishStealthIdentity(chain, secrets, opts = {}) {
             kind: "RegisterStealthIdentity",
             identity: {
                 version: identity.version,
+                spend_pub: bytesToHex(identity.spend_pub),
                 mode: identity.mode,
                 scan_pub_x25519: bytesToHex(identity.scan_pub_x25519),
                 scan_pub_mlkem:  bytesToHex(identity.scan_pub_mlkem),
@@ -190,6 +191,10 @@ export async function publishStealthIdentity(chain, secrets, opts = {}) {
 
     const got = await chain.pollRegistryGet(fromRid, {
         deadlineMs: opts.pollDeadlineMs ?? 30_000,
+        accepts: result => {
+            const record = result.identity ?? result;
+            return record.version === 2 && bytesToHex(record.spend_pub) === bytesToHex(identity.spend_pub);
+        },
     });
     return { fromRid, txid: submitResp.txid, identity, fetched: got };
 }

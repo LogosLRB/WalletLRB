@@ -56,6 +56,8 @@ export function scanBlock(block, secrets, sigma = DEFAULT_WALLET_STEALTH_SIGMA) 
         const meta = tx?.stealth_meta;
         if (!meta) continue;
         const recovered = recoverStealthSpendKey({
+            version: meta.version,
+            spend_pub: secrets.spend_pub,
             scan_sk_x25519: secrets.scan_sk_x25519,
             scan_sk_mlkem: secrets.scan_sk_mlkem,
             ephemeral_x25519: meta.ephemeral_x25519,
@@ -67,8 +69,7 @@ export function scanBlock(block, secrets, sigma = DEFAULT_WALLET_STEALTH_SIGMA) 
             out.push({
                 block_height: block.height,
                 tx_id: tx.id,
-                stealth_rid: recovered.stealth_rid,
-                spend_seed: recovered.spend_seed,
+                ...recovered,
                 amount: tx.amount,
                 tx,
             });

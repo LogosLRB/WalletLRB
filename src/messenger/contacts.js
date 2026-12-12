@@ -1,3 +1,4 @@
+import { readPrivateChatKeys, UnsafeChatKeys } from "./registry_keys.js";
 // src/messenger/contacts.js — Address Book (localStorage CRUD)
 // ──────────────────────────────────────────────────────────────────────
 // Contacts are: { rid_b58, nickname, x25519_pub_b58?, mlkem_pub_b58? }
@@ -17,7 +18,11 @@ const STORAGE_KEY = "logos.messenger.contacts.v1";
 // pre-v567 compat). Encrypted format: "ENC1:" + base64(nonce || ct+tag).
 import { blake3 as _blake3 } from "@noble/hashes/blake3";
 import _bs58 from "bs58";
+import { ed25519 } from "@noble/curves/ed25519";
+import { padJson } from "./padding.js";
 
+let storageOwner = null;
+let storageGeneration = 0;
 let _storageKey = null;   // CryptoKey | null
 
 /** Called from session unlock — derives AES key from ed25519Seed. */
@@ -30,25 +35,37 @@ export async function setStorageKey(ed25519Seed) {
     concatBytes.set(domain, 0);
     concatBytes.set(ed25519Seed, domain.length);
     const rawKey = _blake3(concatBytes, { dkLen: 32 });
-    _storageKey = await crypto.subtle.importKey(
+    const generation = ++storageGeneration;
+    _storageKey = null;
+    storageOwner = null;
+    _cache.clear();
+    _cacheLoaded = false;
+    const key = await crypto.subtle.importKey(
         "raw", rawKey,
         { name: "AES-GCM", length: 256 },
         false, ["encrypt", "decrypt"],
     );
+    if (generation !== storageGeneration) return;
+    _storageKey = key;
+    storageOwner = _bs58.encode(ed25519.getPublicKey(ed25519Seed));
 }
 
 export function clearStorageKey() {
+    storageGeneration++;
+    storageOwner = null;
     _storageKey = null;
+    _cache.clear();
+    _cacheLoaded = false;
 }
 
 const ENC_PREFIX = "ENC1:";
 
-async function encryptForStorage(plaintextStr) {
-    if (!_storageKey) return plaintextStr;   // fall back to plain
+async function encryptForStorage(plaintextStr, key = _storageKey) {
+    if (!key) throw new Error("Messenger storage is locked");
     const data = new TextEncoder().encode(plaintextStr);
     const nonce = crypto.getRandomValues(new Uint8Array(12));
     const ct = await crypto.subtle.encrypt(
-        { name: "AES-GCM", iv: nonce }, _storageKey, data,
+        { name: "AES-GCM", iv: nonce }, key, data,
     );
     const combined = new Uint8Array(12 + ct.byteLength);
     combined.set(nonce, 0);
@@ -92,27 +109,45 @@ let _writeChain = Promise.resolve();
 // Per-key sequence — if a newer write arrives, older write's setItem is dropped.
 const _writeSeq = new Map();
 
+const plainPreferences = new Set([
+    "logos.messenger.endpoint.v1",
+    "logos.messenger.dr_enabled.v1",
+    "logos.messenger.strict_pq.v1",
+]);
+
 export async function warmupCache() {
+    const generation = storageGeneration;
+    if (!_storageKey) return;
     _cache.clear();
     for (let i = 0; i < localStorage.length; i++) {
         const k = localStorage.key(i);
-        if (!k || !k.startsWith("logos.messenger.")) continue;
+        if (!k || !k.startsWith("logos.messenger.") || k.startsWith(INBOX_PREFIX)) continue;
         const raw = localStorage.getItem(k);
         const dec = await decryptFromStorage(raw);
+        if (generation !== storageGeneration) return;
+        if (plainPreferences.has(k)) {
+            if (raw?.startsWith(ENC_PREFIX) && dec !== null && localStorage.getItem(k) === raw) {
+                localStorage.setItem(k, dec);
+            }
+            continue;
+        }
         _cache.set(k, dec);
     }
     _cacheLoaded = true;
     // HIGH-5 FIX: migrate any pre-v580 plaintext entries to encrypted form
     // now that we have a storage key.
-    if (_storageKey) await _migratePlainToEncrypted();
+    if (_storageKey) await _migratePlainToEncrypted(generation);
+    if (generation === storageGeneration && localStorage.getItem(INBOX_PREFIX + storageOwner + ".pending")) {
+        await withInbox(storageOwner, async () => {});
+    }
 }
 
-async function _migratePlainToEncrypted() {
+async function _migratePlainToEncrypted(generation) {
     if (!_storageKey) return;
     const plainKeys = [];
     for (let i = 0; i < localStorage.length; i++) {
         const k = localStorage.key(i);
-        if (!k || !k.startsWith("logos.messenger.")) continue;
+        if (!k || !k.startsWith("logos.messenger.") || plainPreferences.has(k) || k.startsWith(INBOX_PREFIX)) continue;
         const raw = localStorage.getItem(k);
         if (raw && !raw.startsWith(ENC_PREFIX)) plainKeys.push(k);
     }
@@ -121,7 +156,8 @@ async function _migratePlainToEncrypted() {
         if (raw && !raw.startsWith(ENC_PREFIX)) {
             try {
                 const enc = await encryptForStorage(raw);
-                if (enc && enc.startsWith(ENC_PREFIX)) {
+                if (generation !== storageGeneration) return;
+                if (enc && enc.startsWith(ENC_PREFIX) && localStorage.getItem(k) === raw) {
                     localStorage.setItem(k, enc);
                 }
             } catch {}
@@ -139,6 +175,8 @@ function _read(key) {
 }
 
 function _write(key, value) {
+    const encryptionKey = _storageKey;
+    if (!encryptionKey) throw new Error("Messenger storage is locked");
     // Write-through: update cache synchronously so subsequent _read sees fresh data.
     _cache.set(key, value);
     const myTicket = (_writeSeq.get(key) ?? 0) + 1;
@@ -147,7 +185,7 @@ function _write(key, value) {
     // and a newer ticket for the same key invalidates older setItem.
     _writeChain = _writeChain.then(async () => {
         try {
-            const encoded = await encryptForStorage(value);
+            const encoded = await encryptForStorage(value, encryptionKey);
             // If a newer _write for the same key was issued, skip — stale.
             if (_writeSeq.get(key) === myTicket) {
                 localStorage.setItem(key, encoded);
@@ -375,7 +413,7 @@ export function getLastSeen(rid) {
     } catch { return 0; }
 }
 export function setLastSeen(rid, ts) {
-    _write(lastSeenKey(rid), String(ts | 0));
+    _write(lastSeenKey(rid), String(Math.trunc(ts)));
 }
 
 export function totalUnreadCount() {
@@ -394,6 +432,7 @@ export function clearAllMessengerData() {
     const prefixes = [
         "logos.messenger.",
     ];
+    storageGeneration++;
     const toRemove = [];
     for (let i = 0; i < localStorage.length; i++) {
         const k = localStorage.key(i);
@@ -411,7 +450,7 @@ export function clearAllMessengerData() {
 // When ON, sendMessage uses wire v4 with Double Ratchet. Receive ALWAYS supports v4.
 const DR_ENABLED_KEY = "logos.messenger.dr_enabled.v1";
 export function isDrEnabled() {
-    try { return localStorage.getItem(DR_ENABLED_KEY) === "1"; } catch { return false; }
+    try { const value = localStorage.getItem(DR_ENABLED_KEY); return value === "1" || !!value?.startsWith(ENC_PREFIX); } catch { return false; }
 }
 export function setDrEnabled(on) {
     try {
@@ -488,21 +527,9 @@ function _b58_decode(s) {
 
 export async function fetchContactKeysFromRegistry(chain, rid_b58) {
     try {
-        const r = await chain.registryGet(rid_b58);
-        if (!r) return null;
-        // The chain serializes Vec<u8> fields as HEX strings (bytes_as_hex serde
-        // adapter), and the field names follow the Rust struct: scan_pub_x25519,
-        // scan_pub_mlkem. The chain may return either the flat identity object
-        // OR a wrapper { identity: {...} } — handle both.
-        const id = r.identity ?? r;
-        const x_hex = id.scan_pub_x25519;
-        const k_hex = id.scan_pub_mlkem;
-        if (!x_hex || !k_hex) return null;
-        const out = {
-            x25519_pub: bs58encodeHex(x_hex),
-            mlkem_pub: bs58encodeHex(k_hex),
-            mldsa_pub: id.mldsa_pub ?? null,
-        };
+        const keys = await readPrivateChatKeys(chain, rid_b58);
+        if (!keys) return null;
+        const out = {x25519_pub:keys.x25519_pub, mlkem_pub:keys.mlkem_pub};
         // CRIT-3 workaround: chain registry doesn't carry mldsa_pub. Fetch from
         // messenger backend (/messenger-api/identity/{rid}) + verify Ed25519 binding.
         try {
@@ -510,7 +537,8 @@ export async function fetchContactKeysFromRegistry(chain, rid_b58) {
             if (mldsa) out.mldsa_pub_hex = mldsa;
         } catch {}
         return out;
-    } catch {
+    } catch (error) {
+        if (error instanceof UnsafeChatKeys) throw error;
         return null;
     }
 }
@@ -534,25 +562,20 @@ export async function fetchContactMldsaPub(rid_b58) {
         endpoint = "/messenger-api";
     }
     // POST /identity/lookup with rid in BODY — avoids URL log leak on UK.
-    // Falls back to legacy GET if backend doesn't have the new endpoint yet.
+    // A failed lookup is retried using this same route.
     const url = `${endpoint}/identity/lookup`;
     let r;
     try {
         r = await fetch(url, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: _padBodyJson({ rid: rid_b58 }),
+            redirect: "error",
+            referrerPolicy: "no-referrer",
+            body: padJson({ rid: rid_b58 }),
             signal: AbortSignal.timeout(8_000),
         });
     } catch {
         return null;
-    }
-    if (r.status === 404 || r.status === 405) {
-        // Backend pre-v580.1: fall back to GET. New deployments won't hit this.
-        try {
-            r = await fetch(`${endpoint}/identity/${encodeURIComponent(rid_b58)}`,
-                { signal: AbortSignal.timeout(8_000) });
-        } catch { return null; }
     }
     if (!r.ok) return null;
     let body;
@@ -593,30 +616,112 @@ function hexToBytes(s) {
     return out;
 }
 
-// Identity lookup also needs constant-size body padding so MITM cannot
-// distinguish identity-lookup from drop_frame by size.
-const _PAD_TARGET = 11264;
-function _padBodyJson(obj) {
-    const wrapped = { ...obj, _p: "" };
-    const baseLen = JSON.stringify(wrapped).length;
-    const padLen = _PAD_TARGET - baseLen;
-    if (padLen <= 0) return JSON.stringify(obj);
-    const buf = new Uint8Array(Math.ceil(padLen * 0.75));
-    crypto.getRandomValues(buf);
-    const ALPH = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    let pad = "";
-    for (let i = 0; i < buf.length; i++) pad += ALPH[buf[i] & 63];
-    wrapped._p = pad.slice(0, padLen);
-    return JSON.stringify(wrapped);
-}
 
-function bs58encodeHex(hex) {
-    if (typeof hex !== "string") return null;
-    if (hex.length % 2 !== 0) return null;
-    const bytes = new Uint8Array(hex.length / 2);
-    for (let i = 0; i < bytes.length; i++) {
-        bytes[i] = parseInt(hex.substr(i * 2, 2), 16);
-        if (Number.isNaN(bytes[i])) return null;
-    }
-    return _bs58.encode(bytes);
+// The redo record contains only ciphertext. Writing it first makes a crash
+// between the history, ratchet and receipt writes recoverable on redelivery.
+const INBOX_PREFIX = "logos.messenger.inbox.v2.";
+let deliveryTail = Promise.resolve();
+
+export function withInbox(owner, task) {
+    const run = async () => {
+        await _writeChain;
+        const key = _storageKey;
+        const generation = storageGeneration;
+        function check() {
+            if (!key || !(_cacheLoaded && storageOwner === owner && generation === storageGeneration)) {
+                throw new Error("Recipient storage is unavailable");
+            }
+        }
+        check();
+        const prefix = INBOX_PREFIX + owner + ".";
+        const journal = prefix + "pending";
+        async function recover() {
+            const raw = localStorage.getItem(journal);
+            if (!raw) return;
+            const decoded = await decryptFromStorage(raw);
+            if (decoded === null) throw new Error("Cannot recover inbox transaction");
+            const writes = JSON.parse(decoded);
+            const restored = [];
+            for (const [name, before, after] of writes) {
+                const plaintext = await decryptFromStorage(after);
+                if (plaintext === null) throw new Error("Cannot recover inbox value");
+                restored.push([name,before,after,plaintext]);
+            }
+            check();
+            for (const [name,before,after] of restored) {
+                const now = localStorage.getItem(name);
+                if (now !== before && now !== after) throw new Error("Concurrent inbox modification");
+            }
+            for (const [name,,after,plaintext] of restored) {
+                localStorage.setItem(name,after);
+                if (!name.startsWith(prefix)) _cache.set(name,plaintext);
+            }
+            localStorage.removeItem(journal);
+        }
+        await recover();
+        const read = async name => {
+            const raw = localStorage.getItem(name);
+            const value = await decryptFromStorage(raw);
+            if (raw !== null && value === null) throw new Error("Cannot read messenger history");
+            return value;
+        };
+        return task({
+            async seen(digest) {
+                return (await read(prefix + digest)) === digest;
+            },
+            async refreshRatchet(rid) {
+                await _writeChain;
+                const name = ratchetKey(rid);
+                const value = await read(name);
+                check();
+                _cache.set(name,value);
+            },
+            async history(rid) {
+                return JSON.parse(await read(convKey(rid)) || "[]");
+            },
+            async save(rid, entry, nextRatchet, digest) {
+                await _writeChain;
+                const history = convKey(rid);
+                const historyRaw = localStorage.getItem(history);
+                const historyText = await decryptFromStorage(historyRaw);
+                if (historyRaw !== null && historyText === null) throw new Error("Cannot read conversation");
+                const entries = historyText === null ? [] : JSON.parse(historyText);
+                const i = entries.findIndex(item => item.id === entry.id);
+                if (i < 0) entries.push(entry);
+                else entries[i] = entry;
+                while (entries.length > 1000) {
+                    const old = entries.findIndex(item => item.status !== "queued" && item.id !== entry.id);
+                    if (old < 0) throw new Error("Outbox full");
+                    entries.splice(old,1);
+                }
+                const changes = [[history,historyRaw,JSON.stringify(entries)]];
+                if (nextRatchet !== undefined) {
+                    const name = ratchetKey(rid);
+                    changes.push([name,localStorage.getItem(name),nextRatchet]);
+                }
+                if (digest) changes.push([prefix + digest,null,digest]);
+                const tickets = changes.map(([name]) => _writeSeq.get(name));
+                const writes = await Promise.all(changes.map(async ([name,old,value]) =>
+                    [name,old,await encryptForStorage(value,key)]));
+                const intent = await encryptForStorage(JSON.stringify(writes),key);
+                check();
+                if (writes.some(([name,old],i) =>
+                    localStorage.getItem(name) !== old || _writeSeq.get(name) !== tickets[i])) {
+                    throw new Error("Concurrent inbox modification");
+                }
+                localStorage.setItem(journal,intent);
+                // No await between the intent, component writes and removal.
+                for (let i=0;i<writes.length;i++) {
+                    const [name,,encoded] = writes[i];
+                    localStorage.setItem(name,encoded);
+                    if (!name.startsWith(prefix)) _cache.set(name,changes[i][2]);
+                }
+                localStorage.removeItem(journal);
+            },
+        });
+    };
+    if (globalThis.navigator?.locks) return navigator.locks.request(INBOX_PREFIX + owner,run);
+    const result = deliveryTail.then(run);
+    deliveryTail = result.catch(() => {});
+    return result;
 }

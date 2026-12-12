@@ -7,8 +7,10 @@
 // app.js suitable for serving from the same origin" requirement.
 
 import { defineConfig } from "vite";
+import wasm from "vite-plugin-wasm";
 
 export default defineConfig(({ mode }) => ({
+    plugins: [wasm()],
     root: ".",
     publicDir: false, // no copy-pass-through directory; we own every byte
     base: "./",

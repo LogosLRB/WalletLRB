@@ -76,3 +76,16 @@ All notable changes to this project are documented here. Format roughly follows 
 ## Older
 
 Earlier versions (v555–v579) are documented in the project history.
+
+## Unreleased · LRB14 wallet candidate
+
+- Verify the configured network before authorizing a protected payment. Missing or inconsistent network information prevents that payment. Existing accounts require an explicit choice.
+- Separate local submission, inclusion and finality reported by the selected node. Match a receipt to the signed transaction before displaying a final state.
+- Refuse unsupported partial stake withdrawals before signing.
+- Test message key progression, peer DH changes, out-of-order delivery and session serialization without logging key fragments.
+
+A protected address conceals the underlying public key until a spend reveals it. Payment amounts, links and network metadata require separate privacy assessment. A node-reported status does not independently verify a quorum certificate. The messaging tests do not establish post-quantum recovery after compromise.
+
+### Integration checks
+
+Run `npm ci` with a supported Node version. Set `LRB_CANONICAL_HELPER` to the matching executable supplied by the node build for cross-language tests. Run `npm test -- --maxWorkers=1`, `npm run build`, `node test_v3_local.mjs`, `node test_v4_roundtrip.mjs` and `node test_ratchet.mjs`. For the optional offline vector check, follow the fixture instructions in scripts/acvp.mjs. Use an independently verified network configuration for the target deployment. Do not derive trust from a reply by the RPC being checked.

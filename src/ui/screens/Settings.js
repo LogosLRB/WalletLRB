@@ -143,10 +143,12 @@ function MessengerSecurityToggles() {
                 messenger.setDrEnabled(e.target.checked);
                 setDr(e.target.checked);
             }} />
-            <span><b>Double Ratchet (PFS+PCS)</b> — каждое сообщение под новым ключом, утечка seed не раскрывает прошлое</span>
+            <span><b>Double Ratchet (V4)</b> — отдельный ключ для каждого сообщения</span>
         </label>
         <p class="muted small" style="margin:0 0 12px 26px">
-            ⚠ Включай ТОЛЬКО когда у всех твоих контактов wallet ≥ v582.
+            В V4 ключ X25519 обновляется по ходу сеанса, а ключ получателя ML-KEM постоянен.
+            Постквантовое восстановление секретности после компрометации сеанса пока не подтверждено.
+            Включай режим, когда у всех контактов wallet ≥ v582.
             Старые wallet'ы не смогут расшифровать v4 wire.
         </p>
         <label style="display:flex;align-items:center;gap:8px;padding:6px 0">

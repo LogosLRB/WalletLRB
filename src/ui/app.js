@@ -1,3 +1,8 @@
+import { matchChatKeys, readPrivateChatKeys } from "../messenger/registry_keys.js";
+import { padJson } from "../messenger/padding.js";
+import { getEndpoint as mailboxEndpoint } from "../messenger/mailbox.js";
+import { protectLegacyInbox } from "../stealth_spend.js";
+import { spendingPublicKey } from "../crypto/stealth_child.js";
 // Top-level App component + state machine.
 //
 // State machine (decided at boot, then routed):
@@ -41,7 +46,7 @@ import { Receive } from "./screens/Receive.js";
 import { Send } from "./screens/Send.js";
 import { Settings } from "./screens/Settings.js";
 import { Bridge } from "./screens/Bridge.js";
-import { Messenger } from "./screens/Messenger.js";
+import { Messenger, MessengerAccess } from "./screens/Messenger.js";
 import { Contacts } from "./screens/Contacts.js";
 import { Staking } from "./screens/Staking.js";
 import { Splash } from "./screens/Splash.js";
@@ -92,6 +97,8 @@ export function App() {
     const [route, navigate] = useRoute();
     const app = useAppState();
     const [booted, setBooted] = useState(false);
+    const [storageSession, setStorageSession] = useState(null);
+    const [chatSession, setChatSession] = useState(null);
 
     useEffect(() => {
         boot().finally(() => setBooted(true));
@@ -111,6 +118,8 @@ export function App() {
                 setAppState({ messengerPoll: null });
             }
             // Clear messenger encrypted-storage key on lock.
+            setChatSession(null);
+            setStorageSession(null);
             messenger.clearStorageKey();
             return;
         }
@@ -118,25 +127,17 @@ export function App() {
 
         // Initialize messenger encrypted-storage key from session seed
         // and warm the synchronous read cache once.
+        let active = true;
         messenger.setStorageKey(app.session.secrets.ed25519Seed)
             .then(() => messenger.warmupCache())
-            .catch(() => { /* swallow — fall back to plaintext for older entries */ });
-
-        // Auto-publish messenger keys to chain registry so anyone can write to me.
-        // Idempotent + self-retrying — runs immediately, then every 60s until
-        // successful registration is observed on chain.
-        const autoPubTimer = startAutoPublishRetry(app.chain, app.session);
-
-        // Publish ML-DSA pubkey to messenger backend (workaround for CRIT-3:
-        // chain registry doesn't carry mldsa_pub). Self-retrying every 5 min.
-        // See startAutoPublishMldsaPub below.
-        const mldsaPubTimer = startAutoPublishMldsaPub(app.session);
-
+            .then(() => { if (active) setStorageSession(app.session); })
+            .catch(() => { if (active) setAppState({error:"Не удалось открыть хранилище мессенджера"}); });
         const svc = createScanService({
             chain: app.chain,
             secrets: {
                 scan_sk_x25519: app.session.secrets.x25519ScanSecret,
                 scan_sk_mlkem: app.session.secrets.mlKemSk,
+                spend_pub: spendingPublicKey(app.session.secrets.ed25519Seed),
             },
             rid: ridFromSession(app.session),
             onStatus: (s) => {
@@ -147,30 +148,23 @@ export function App() {
             },
         });
         setAppState({ scanService: svc });
+        walletStore.getState()
+            .then(state => protectLegacyInbox(app.chain, app.session.secrets, state.inbox ?? []))
+            .catch(error => console.warn("Legacy inbox migration deferred:", error.name));
         svc.start();
-
-        // Background messenger poll — runs for the WHOLE session, not just while
-        // the user is on /messenger. Without this, recipients on /dashboard
-        // never receive messages (the in-component poll dies on screen change).
-        const msgPoll = createMessengerPollService({
-            session: app.session,
-            chain: app.chain,
-            onResult: (_r) => {
-                // Bump walletState so BottomNav unread badge can re-render.
-                walletStore.getState().then((ws) => setAppState({ walletState: ws }));
-            },
-        });
-        msgPoll.start();
-        setAppState({ messengerPoll: msgPoll });
-
-        return () => {
-            if (autoPubTimer.stop) autoPubTimer.stop();
-            if (mldsaPubTimer.stop) mldsaPubTimer.stop();
-            svc.stop();
-            msgPoll.stop();
-        };
+        return () => { active = false; svc.stop(); };
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [app.chain, app.session]);
+
+    useEffect(() => {
+        if (!app.session || app.session !== chatSession || app.session !== storageSession) return;
+        const poll = createMessengerPollService({
+            session:app.session, chain:app.chain,
+            onResult:() => walletStore.getState().then(walletState => setAppState({walletState})),
+        });
+        poll.start();
+        return () => poll.stop();
+    }, [app.session, app.chain, chatSession, storageSession]);
 
     // ── auto-lock (idle 10 min, hidden 60 s, pagehide immediate) ──
     // Mounted only while a session is live. The cleanup function is
@@ -237,10 +231,12 @@ export function App() {
             body = html`<${Bridge} />`;
             break;
         case "/messenger":
-            body = html`<${Messenger} />`;
+            body = app.session === chatSession && storageSession === app.session
+                ? html`<${Messenger} />`
+                : html`<${MessengerAccess} ready=${storageSession === app.session} onEnable=${setChatSession} />`;
             break;
         case "/contacts":
-            body = html`<${Contacts} />`;
+            body = html`<${Contacts} online=${app.session === chatSession && storageSession === app.session} />`;
             break;
         default:
             // Unknown route — bounce home.
@@ -279,71 +275,6 @@ export function App() {
 import bs58 from "bs58";
 
 /**
- * Idempotent single-shot publish attempt. Sets walletState.registryStatus and
- * walletState.registryError so the UI can surface progress/failure.
- *
- * @returns {Promise<boolean>} true if registry now contains my identity.
- */
-async function attemptPublish(chain, session) {
-    if (!chain || !session?.secrets) return false;
-    const rid = bs58.encode(session.secrets.ed25519Pub);
-    try {
-        const existing = await chain.registryGet(rid);
-        if (existing) {
-            await walletStore.update({ registryStatus: "registered", registryError: null });
-            const ws = await walletStore.getState();
-            setAppState({ walletState: ws });
-            return true;
-        }
-    } catch { /* registry/get 404 → proceed */ }
-
-    await walletStore.update({ registryStatus: "publishing", registryError: null });
-    try {
-        await publishStealthIdentity(chain, session.secrets, {
-            mode: "Stealth",
-            hybrid: true,
-            mlKemPk: session.secrets.mlKemPk,
-            mlDsaPk: session.secrets.mlDsaPk,
-        });
-        await walletStore.update({ registryStatus: "registered", registryMode: "Stealth", registryError: null });
-        const ws = await walletStore.getState();
-        setAppState({ walletState: ws });
-        return true;
-    } catch (e) {
-        await walletStore.update({
-            registryStatus: "publish_failed",
-            registryError: e?.message ?? String(e),
-        });
-        const ws = await walletStore.getState();
-        setAppState({ walletState: ws });
-        return false;
-    }
-}
-
-/**
- * Kick off an immediate publish attempt + retry every 60s until success.
- * Returns a handle with .stop() to cancel.
- */
-function startAutoPublishRetry(chain, session) {
-    let stopped = false;
-    let timer = null;
-    const tick = async () => {
-        if (stopped) return;
-        const ok = await attemptPublish(chain, session).catch(() => false);
-        if (stopped || ok) return;
-        timer = setTimeout(tick, 60_000);
-    };
-    // Fire on next event-loop tick (don't block render).
-    Promise.resolve().then(tick);
-    return {
-        stop() {
-            stopped = true;
-            if (timer) clearTimeout(timer);
-        },
-    };
-}
-
-/**
  * Compute base58 RID from a Session's Ed25519 public key. The session
  * surfaces `ed25519Pub` (32 bytes) so we don't need to re-derive
  * here.
@@ -362,30 +293,13 @@ export function ridFromSession(session) {
 import { ed25519 as _ed25519 } from "@noble/curves/ed25519";
 
 const MLDSA_PUB_DOMAIN = "LOGOS:MSG:MLDSA_PUB_BINDING:v1";
-const _MLDSA_RETRY_MS = 5 * 60_000;   // 5 min
 
 async function publishMldsaPubOnce(session) {
     if (!session?.secrets?.mlDsaPk) return false;
     const rid_b58 = bs58.encode(session.secrets.ed25519Pub);
 
-    // Check if already published (idempotent) — POST avoids RID in URL log.
-    try {
-        const cur = await fetch(`/messenger-api/identity/lookup`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: _padBodyJsonForApp({ rid: rid_b58 }),
-            signal: AbortSignal.timeout(8_000),
-        });
-        if (cur.ok) {
-            const j = await cur.json().catch(() => null);
-            if (j && j.mldsa_pub_hex) {
-                const expected = bytesToHexUtil(session.secrets.mlDsaPk);
-                if (j.mldsa_pub_hex.toLowerCase() === expected.toLowerCase()) {
-                    return true;   // already correctly published
-                }
-            }
-        }
-    } catch { /* fall through to publish */ }
+    const known = await messenger.fetchContactMldsaPub(rid_b58);
+    if (known === bytesToHexUtil(session.secrets.mlDsaPk)) return true;
 
     // Build signed binding: sig_ed25519( "LOGOS:MSG:MLDSA_PUB_BINDING:v1" || rid_bytes || mldsa_pub )
     const domainBytes = new TextEncoder().encode(MLDSA_PUB_DOMAIN);
@@ -403,10 +317,11 @@ async function publishMldsaPubOnce(session) {
         sig_ed25519_hex: bytesToHexUtil(sigEd),
     };
     try {
-        const r = await fetch("/messenger-api/identity/publish", {
+        const r = await fetch(`${mailboxEndpoint()}/identity/publish`, {
+            redirect: "error",
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: _padBodyJsonForApp(body),
+            body: padJson(body),
             signal: AbortSignal.timeout(10_000),
         });
         return r.ok;
@@ -415,38 +330,7 @@ async function publishMldsaPubOnce(session) {
     }
 }
 
-const _APP_PAD_TARGET = 11264;
-function _padBodyJsonForApp(obj) {
-    const wrapped = { ...obj, _p: "" };
-    const baseLen = JSON.stringify(wrapped).length;
-    const padLen = _APP_PAD_TARGET - baseLen;
-    if (padLen <= 0) return JSON.stringify(obj);
-    const buf = new Uint8Array(Math.ceil(padLen * 0.75));
-    crypto.getRandomValues(buf);
-    const ALPH = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    let pad = "";
-    for (let i = 0; i < buf.length; i++) pad += ALPH[buf[i] & 63];
-    wrapped._p = pad.slice(0, padLen);
-    return JSON.stringify(wrapped);
-}
 
-function startAutoPublishMldsaPub(session) {
-    let stopped = false;
-    let timer = null;
-    const tick = async () => {
-        if (stopped) return;
-        const ok = await publishMldsaPubOnce(session).catch(() => false);
-        if (stopped) return;
-        timer = setTimeout(tick, ok ? _MLDSA_RETRY_MS : 60_000);
-    };
-    Promise.resolve().then(tick);
-    return {
-        stop() {
-            stopped = true;
-            if (timer) clearTimeout(timer);
-        },
-    };
-}
 
 function bytesToHexUtil(u8) {
     let s = "";
@@ -466,4 +350,19 @@ export function nextStateChange() {
             resolve(s);
         });
     });
+}
+
+export async function registerMessengerKeys(chain, session) {
+    const rid = ridFromSession(session);
+    const {x25519ScanPub, mlKemPk, mlDsaPk} = session.secrets;
+    let keys = await readPrivateChatKeys(chain, rid);
+    if (keys) matchChatKeys(keys, bs58.encode(x25519ScanPub), bs58.encode(mlKemPk));
+    if (!keys || keys.version !== 2) {
+        await publishStealthIdentity(chain, session.secrets, {mode:"Stealth", hybrid:true, mlKemPk, mlDsaPk});
+        keys = await readPrivateChatKeys(chain, rid);
+        matchChatKeys(keys, bs58.encode(x25519ScanPub), bs58.encode(mlKemPk));
+    }
+    if (!await publishMldsaPubOnce(session)) throw new Error("Служба доставки не подтвердила привязку ключа.");
+    await walletStore.update({registryStatus:"registered", registryMode:"Stealth", registryError:null});
+    setAppState({walletState:await walletStore.getState()});
 }

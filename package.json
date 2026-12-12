@@ -37,6 +37,7 @@
     "smoke:wallet": "node scripts/smoke-wallet.js"
   },
   "dependencies": {
+    "@emurgo/cardano-serialization-lib-browser": "15.0.3",
     "@noble/curves": "1.6.0",
     "@noble/hashes": "1.5.0",
     "@noble/post-quantum": "0.4.1",
@@ -47,8 +48,17 @@
     "preact": "10.29.1"
   },
   "devDependencies": {
+    "@emurgo/cardano-serialization-lib-nodejs": "15.0.3",
+    "@vitest/coverage-v8": "4.1.12",
     "fake-indexeddb": "6.0.0",
-    "vite": "5.4.20",
-    "vitest": "2.1.9"
+    "vite": "6.4.6",
+    "vite-plugin-wasm": "3.6.0",
+    "vitest": "4.1.12"
+  },
+  "imports": {
+    "#stealth-keys": {
+      "browser": "@emurgo/cardano-serialization-lib-browser",
+      "default": "@emurgo/cardano-serialization-lib-nodejs"
+    }
   }
 }

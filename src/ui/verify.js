@@ -61,8 +61,10 @@ export function confirmAction(req) {
     });
 }
 
-function accept() {
+function accept(answer, request = currentRequest?.req) {
     const r = currentRequest;
+    if (!r || r.req !== request) return;
+    if (r.req.requiredText != null && answer !== r.req.requiredText) return;
     currentRequest = null;
     notify();
     if (r) {
@@ -83,6 +85,7 @@ function reject() {
 
 export function VerifyHost() {
     const [req, setReq] = useState(currentRequest?.req ?? null);
+    const [confirmation, setConfirmation] = useState(null);
     useEffect(() => {
         const fn = (state) => setReq(state?.req ?? null);
         subs.add(fn);
@@ -108,6 +111,8 @@ export function VerifyHost() {
     const chainId = req.chainId ?? null;
     const note = req.note ?? null;
     const noteKind = req.noteKind ?? "warn";
+    const answer = confirmation?.req === req ? confirmation.value : "";
+    const needsAddress = req.requiredText != null;
 
     return html`<div class="modal-overlay" onClick=${reject}>
         <div class="modal-card" onClick=${(e) => e.stopPropagation()}>
@@ -123,9 +128,15 @@ export function VerifyHost() {
                 )}
             </div>
             ${note ? html`<${Notice} kind=${noteKind}>${note}<//>` : null}
+            ${needsAddress ? html`<label class="field">
+                <span class="field-label">Введите полный адрес из независимого источника</span>
+                <input class="field-input is-mono" value=${answer} autocomplete="off" spellcheck=${false}
+                    autocapitalize="off" onPaste=${(e) => e.preventDefault()} onDrop=${(e) => e.preventDefault()}
+                    onInput=${(e) => setConfirmation({ req, value: e.target.value })} />
+            </label>` : null}
             <div class="modal-actions">
                 <${Button} kind="secondary" onClick=${reject}>${cancelLabel}<//>
-                <${Button} kind=${tone} onClick=${accept}>${confirmLabel}<//>
+                <${Button} kind=${tone} disabled=${needsAddress && answer !== req.requiredText} onClick=${() => accept(answer, req)}>${confirmLabel}<//>
             </div>
         </div>
     </div>`;

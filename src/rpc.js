@@ -81,6 +81,10 @@ export class ChainClient {
         }
         this.baseUrl = baseUrl.replace(/\/+$/, "");
         this.timeoutMs = opts.timeoutMs ?? 10_000;
+        const env = import.meta.env;
+        this.paymentNetworkDomain = this.baseUrl === env?.VITE_BOUND_PAYMENT_RPC_URL
+            ? env.VITE_BOUND_PAYMENT_DOMAIN
+            : null;
         // Sprint S1c — bridge key for /sync/blocks SYNC scope. Set via
         // `setBridgeKey` or pass via `opts.bridgeKey`. Production wallet
         // path without a bridge key is a tracked gap (out-of-scope here).
@@ -100,6 +104,11 @@ export class ChainClient {
     /** Set or clear the bridge key used for SYNC-scoped reads. */
     setBridgeKey(key) {
         this.bridgeKey = key && typeof key === "string" ? key : null;
+    }
+
+    async txStatus(id) {
+        if (typeof id !== "string" || !/^[0-9a-f]{64}$/.test(id)) throw new TypeError("Invalid payment ID");
+        return this.#getJson("/tx_status/" + id);
     }
 
     /**
@@ -143,6 +152,19 @@ export class ChainClient {
             path += `?limit=${encodeURIComponent(opts.limit)}`;
         }
         return await this.#getJson(path);
+    }
+
+    async finalizedHistory(rid, { limit = 50, cursor } = {}) {
+        if (typeof rid !== "string" || !rid) throw new TypeError("History requires a RID");
+        const query = new URLSearchParams({ limit: String(limit) });
+        if (cursor != null) query.set("cursor", cursor);
+        const page = await this.#getJson(`/archive/finalized/history/${encodeURIComponent(rid)}?${query}`);
+        if (!Array.isArray(page?.items) || !Number.isSafeInteger(page.snapshot_height) ||
+            page.snapshot_height < 1 || !/^[a-f0-9]{64}$/.test(page.snapshot_hash) || typeof page.has_more !== "boolean" ||
+            (page.has_more ? typeof page.next_cursor !== "string" || !page.next_cursor : page.next_cursor !== null)) {
+            throw new RpcParseError(new Error("Invalid finalized history page"), page);
+        }
+        return page;
     }
 
     /**

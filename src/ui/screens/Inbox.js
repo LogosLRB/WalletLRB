@@ -5,11 +5,16 @@
 // service, useful when the user knows a Tx was sent in the last 5s
 // and doesn't want to wait for the next interval tick.
 
-import { useEffect, useState } from "preact/hooks";
+import { useEffect, useRef, useState } from "preact/hooks";
 
 import { html } from "../htm.js";
-import { useAppState, setAppState } from "../state.js";
+import { useAppState, getAppState, setAppState } from "../state.js";
 import * as walletStore from "../../wallet_store.js";
+import { confirmAction } from "../verify.js";
+import { ridFromSession } from "../app.js";
+import { spendInboxOutput } from "../../stealth_spend.js";
+import { FEE_STANDARD } from "../../fees.js";
+import { asU64 } from "../../uint.js";
 import {
     Button,
     Card,
@@ -24,6 +29,49 @@ export function Inbox() {
     const app = useAppState();
     const [scanning, setScanning] = useState(false);
     const [err, setErr] = useState(null);
+    const [submitted, setSubmitted] = useState(null);
+    const [busy, setBusy] = useState(false);
+    const spending = useRef(false);
+
+    async function moveToWallet(item) {
+        if (spending.current || !app.chain || !app.session) return;
+        spending.current = true;
+        setBusy(true);
+        setErr(null);
+        setSubmitted(null);
+        const isCurrent = () => {
+            const state = getAppState();
+            return state.session === app.session && state.chain === app.chain;
+        };
+        try {
+            const to = ridFromSession(app.session);
+            const balance = await app.chain.balance(item.stealth_rid);
+            if (!isCurrent()) return;
+            const amount = asU64(balance.balance) - BigInt(FEE_STANDARD);
+            if (amount <= 0n) throw new Error("На выходе недостаточно средств для комиссии");
+            if (!await confirmAction({
+                kind: "Перевод Stealth на свой адрес",
+                fields: [
+                    { label: "Stealth-выход", value: item.stealth_rid, mono: true },
+                    { label: "Получатель", value: to, mono: true },
+                    { label: "Сумма", value: formatLgn(amount) },
+                    { label: "Комиссия", value: formatLgn(FEE_STANDARD) },
+                    { label: "Публичность", value: "Перевод навсегда свяжет этот выход с вашим адресом в блокчейне." },
+                ],
+                confirmLabel: "Подтвердить перевод",
+                cancelLabel: "Отмена",
+            }) || !isCurrent()) return;
+            const result = await spendInboxOutput(app.chain, app.session.secrets, item, {
+                to, amount, fee: FEE_STANDARD, expectedNonce: asU64(balance.nonce), isCurrent,
+            });
+            if (isCurrent()) setSubmitted(result.txid ?? "принят");
+        } catch (e) {
+            if (isCurrent()) setErr(e?.message ?? String(e));
+        } finally {
+            spending.current = false;
+            setBusy(false);
+        }
+    }
 
     useEffect(() => {
         if (!app.scanService) return;
@@ -58,7 +106,7 @@ export function Inbox() {
             <p class="muted">
                 Stealth-выходы, восстановленные кошельком по твоим scan-ключам.
                 Каждая запись — приватный приход без публичной связи с твоим
-                адресом. Чтобы потратить — отправь со страницы кошелька.
+                адресом. Выход можно перевести на свой адрес кошелька.
             </p>
             ${status
                 ? html`<p class="scan-status muted small">
@@ -70,6 +118,7 @@ export function Inbox() {
         <//>
 
         ${err ? html`<${Notice} kind="error">${err}<//>` : null}
+        ${submitted ? html`<p>Перевод передан в Testnet. Идентификатор — ${submitted}.</p>` : null}
 
         ${inbox.length === 0
             ? html`<${Card}><p class="muted">Пока пусто. Stealth-транзакции появятся
@@ -90,6 +139,8 @@ export function Inbox() {
                             <span>rid: ${shortRid(it.stealth_rid, 10, 6)}</span>
                             <${CopyPill} text=${it.stealth_rid} label="скопировать" />
                         </div>
+                        ${!it.spent && app.session && html`<${Button} kind="secondary" disabled=${busy}
+                            onClick=${() => moveToWallet(it)}>Перевести на мой кошелёк<//>`}
                     </li>`,
                 )}
             </ul>`}

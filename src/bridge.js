@@ -166,7 +166,7 @@ export function validateAmount(amount) {
         throw new BridgeWithdrawError(`amount not a decimal: "${amount}"`);
     }
     // Reject "0" / "0.0" / "0.000…".
-    if (/^0(\.0+)?$/.test(amount)) {
+    if (!/[1-9]/.test(amount)) {
         throw new BridgeWithdrawError("amount must be > 0");
     }
 }

@@ -19,8 +19,7 @@ export default defineConfig({
         // Keep tests sequential — Argon2 is memory-heavy (16 MiB per worker)
         // and parallelism gains nothing for a foundation suite of this size.
         pool: "threads",
-        poolOptions: {
-            threads: { singleThread: true },
-        },
+        maxWorkers: 1,
+        isolate: false,
     },
 });

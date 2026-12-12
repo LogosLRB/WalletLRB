@@ -228,10 +228,10 @@ export function Topbar(props) {
                 ? html`<span class="pill pill-muted">h: ${head.height}</span>`
                 : null}
             ${rid
-                ? html`<span class="pill" title=${rid}>${shortRid(rid, 4, 4)}</span>`
+                ? html`<span class="pill" title=${rid}>RID · ${shortRid(rid, 4, 4)}</span>`
                 : null}
             ${balance != null
-                ? html`<span class="pill pill-gold">${formatLgn(balance)}</span>`
+                ? html`<span class="pill pill-gold">RID · ${formatLgn(balance)}</span>`
                 : null}
             <span class=${liveCls} aria-label=${live ? "онлайн" : "не в сети"}></span>
             ${onNavigate
