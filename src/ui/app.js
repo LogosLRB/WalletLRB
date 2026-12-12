@@ -39,6 +39,7 @@ import { setTheme } from "./theme.js";
 // Lazily-imported screens kept here so the bundle stays single-file
 // (vite + inlineDynamicImports collapses these). Importing eagerly is
 // fine — total LOC is small and tree-shake skips unused exports anyway.
+import { TestnetAccount } from "./screens/TestnetAccount.js";
 import { Dashboard } from "./screens/Dashboard.js";
 import { Inbox } from "./screens/Inbox.js";
 import { Onboarding } from "./screens/Onboarding.js";
@@ -54,6 +55,8 @@ import { Unlock } from "./screens/Unlock.js";
 import { BottomNav, ResonanceBg, ResonanceFooter, Topbar } from "./components.js";
 import { VerifyHost } from "./verify.js";
 import { startAutoLock } from "./auto_lock.js";
+
+const testnet21 = import.meta.env?.VITE_LOGOS_TESTNET21 === "1";
 
 // ─── boot ───────────────────────────────────────────────────────
 
@@ -71,7 +74,7 @@ export async function boot() {
         // logosblockchain.com nginx). Node fallback stays bare 127.0.0.1:8080
         // for smoke tests that spawn a local node without an /api prefix.
         const chain = new ChainClient(
-            ws.rpcUrl && ws.rpcUrl.length > 0
+            !testnet21 && ws.rpcUrl && ws.rpcUrl.length > 0
                 ? ws.rpcUrl
                 : `${typeof location !== "undefined" ? location.origin + "/api" : ""}` || "http://127.0.0.1:8080",
         );
@@ -123,6 +126,7 @@ export function App() {
             messenger.clearStorageKey();
             return;
         }
+        if (testnet21) return;
         if (app.scanService) return; // already running
 
         // Initialize messenger encrypted-storage key from session seed
@@ -157,7 +161,7 @@ export function App() {
     }, [app.chain, app.session]);
 
     useEffect(() => {
-        if (!app.session || app.session !== chatSession || app.session !== storageSession) return;
+        if (testnet21 || !app.session || app.session !== chatSession || app.session !== storageSession) return;
         const poll = createMessengerPollService({
             session:app.session, chain:app.chain,
             onResult:() => walletStore.getState().then(walletState => setAppState({walletState})),
@@ -208,7 +212,9 @@ export function App() {
     // Authenticated shell: header omitted on per-screen basis,
     // BottomNav on the main routes.
     let body;
-    switch (route) {
+    if (testnet21 && route !== "/send") {
+        body = html`<${TestnetAccount} receive=${route === "/receive"} />`;
+    } else switch (route) {
         case "/dashboard":
             body = html`<${Dashboard} />`;
             break;
@@ -244,8 +250,8 @@ export function App() {
             body = html`<${Splash} message="перенаправление" />`;
     }
 
-    const rid = app.session ? ridFromSession(app.session) : null;
-    const balance = app.balance?.balance ?? null;
+    const rid = testnet21 ? null : app.session ? ridFromSession(app.session) : null;
+    const balance = testnet21 ? null : app.balance?.balance ?? null;
     const head = app.head ?? null;
     const live = head?.height != null;
 
@@ -256,7 +262,7 @@ export function App() {
             balance=${balance}
             head=${head}
             live=${live}
-            onNavigate=${navigate}
+            onNavigate=${testnet21 ? null : navigate}
             onLock=${() => {
                 try { app.session?.lock?.(); } catch { /* already locked */ }
                 setAppState({ session: null });
@@ -265,7 +271,7 @@ export function App() {
         />
         <main class="app-main">${body}</main>
         <${ResonanceFooter} />
-        <${BottomNav} route=${route} onNavigate=${navigate} />
+        <${BottomNav} testnet21=${testnet21} route=${route} onNavigate=${navigate} />
         <${VerifyHost} />
     </div>`;
 }

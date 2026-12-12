@@ -171,7 +171,7 @@ export function BottomNav(props) {
         { id: "/messenger", label: "Чат", icon: "✉" },
     ];
     return html`<nav class="bottom-nav">
-        ${items.map(
+        ${(props.testnet21 ? items.slice(0, 3) : items).map(
             (it) => html`<button
                 type="button"
                 class=${`nav-item${route === it.id ? " is-active" : ""}`}

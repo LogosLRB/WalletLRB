@@ -44,6 +44,7 @@ import { checkedRecipient, paymentAddress } from "../../payment_recipient.js";
 const EXPLORER_BASE = "https://logosblockchain.com/explorer/";
 
 export function Send() {
+    const testnet21 = import.meta.env?.VITE_LOGOS_TESTNET21 === "1";
     const app = useAppState();
     const [recipient, setRecipient] = useState("");
     const [contactAddress, setContactAddress] = useState("");
@@ -167,6 +168,10 @@ export function Send() {
             return;
         }
         const recipientTrim = checked.address;
+        if (testnet21 && (!committed || stealth || !recipientTrim.startsWith(committedAddressPrefix))) {
+            setErr("В LRB21 доступны только переводы между адресами lrbpq2.");
+            return;
+        }
         const amount = parseLgnInput(amountLgn);
         if (amount == null || amount <= 0n) {
             setErr("Ошибка: сумма должна быть положительным числом (макс 6 знаков после точки).");
@@ -327,8 +332,8 @@ export function Send() {
                     setFeeTier(DEFAULT_FEE_TIER); setErr(null);
                 }}>
                     <option value="committed">Гибридный lrbpq2</option>
-                    <option value="hybrid" disabled=${!enabled || !keys?.mlDsaSk || !keys?.mlDsaPk}>Предыдущий lrbpq1</option>
-                    <option value="legacy">Классический RID · прежний счёт</option>
+                    <option value="hybrid" disabled=${testnet21 || !enabled || !keys?.mlDsaSk || !keys?.mlDsaPk}>Предыдущий lrbpq1</option>
+                    <option value="legacy" disabled=${testnet21}>Классический RID · прежний счёт</option>
                 </select>
             </label>
             ${addressMode === "committed" && account.error && html`<${Notice} kind="warn">${account.error}<//>`}
