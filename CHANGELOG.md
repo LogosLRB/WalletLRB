@@ -2,6 +2,9 @@
 
 All notable changes to this project are documented here. Format roughly follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## Unreleased · LRB15
+- Reject mismatched balance accounts, amounts or nonces outside the exact unsigned range, and inconsistent head and finalized heights before updating the UI.
+
 ## [0.587.0] - 2026-06-02
 
 ### Added

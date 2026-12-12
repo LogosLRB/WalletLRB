@@ -1,3 +1,5 @@
+import { asU64 } from "./uint.js";
+
 // Minimal HTTP client for the chain endpoints S1b needs.
 //
 // Endpoints are intentionally narrow — only what the Register flow
@@ -115,7 +117,12 @@ export class ChainClient {
      * GET /head — { height, finalized, rscore, sigma }.
      */
     async head() {
-        return await this.#getJson("/head");
+        const h = await this.#getJson("/head");
+        if (!Number.isSafeInteger(h?.height) || !Number.isSafeInteger(h.finalized) ||
+            h.finalized < 0 || h.finalized > h.height) {
+            throw new RpcParseError(new Error("Inconsistent chain heights"));
+        }
+        return h;
     }
 
     /**
@@ -130,7 +137,16 @@ export class ChainClient {
         if (typeof rid !== "string" || rid.length === 0) {
             throw new TypeError("balance: rid must be a non-empty string");
         }
-        return await this.#getJson(`/balance/${encodeURIComponent(rid)}`);
+        const data = await this.#getJson(`/balance/${encodeURIComponent(rid)}`);
+        // Check the account and precision before the response reaches any screen.
+        if (data?.rid !== rid) throw new RpcParseError(new Error("Balance account mismatch"));
+        try {
+            asU64(data.balance);
+            asU64(data.nonce);
+        } catch {
+            throw new RpcParseError(new Error("Invalid balance or nonce"));
+        }
+        return data;
     }
 
     /**
