@@ -255,15 +255,16 @@ export async function delegate(chain, session, { validator, amount_micro }) {
 }
 
 /**
- * Start cooldown on `amount_micro` from the position at `validator`.
- * Passing `0` (the default) is the chain's "full-position" signal for
- * v559 compat; > 0 starts partial cooldown.
+ * Start cooldown on the full position at this validator.
  */
 export async function undelegate(chain, session, { validator, amount_micro = 0 }) {
+    if (asU64(amount_micro) !== 0n) {
+        throw new StakeError("undelegate: full position requires amount 0", "bad_amount");
+    }
     return await submitStakeAction(chain, session, {
         action: "undelegate",
         validator,
-        amount: asU64(amount_micro),
+        amount: 0n,
     });
 }
 

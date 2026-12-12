@@ -310,6 +310,14 @@ describe("staking — high-level helpers (stub chain)", () => {
         ).rejects.toBeInstanceOf(StakeNonceConflict);
     });
 
+    it("rejects a partial withdrawal before requesting a nonce", async () => {
+        const chain = makeStubChain();
+        await expect(undelegate(chain, makeStubSession(), {
+            validator: makeValidatorRid(), amount_micro: 10000n,
+        })).rejects.toBeInstanceOf(StakeError);
+        expect(chain.calls).toEqual([]);
+    });
+
     it("undelegate(0) / claim() / harvest() route to the correct RPC method", async () => {
         const chain = makeStubChain({ nonce: 3 });
         const session = makeStubSession();
