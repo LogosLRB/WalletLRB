@@ -2,7 +2,7 @@
 //
 // Five actions (v559 button labels, Russian):
 //   "Положить"              → delegate(amount > 0)
-//   "Снять (cooldown 6765 блоков)" → undelegate(amount, may be 0)
+//   "Снять всю позицию (cooldown 6765 блоков)" → undelegate(0)
 //   "Забрать после cooldown"  → claim()
 //   "Собрать %"              → harvest()
 //   "Обновить"               → reload stakeMy()
@@ -115,7 +115,7 @@ export function Staking() {
         if (!app.chain) return;
         try {
             const j = await app.chain.validatorList();
-            const list = Array.isArray(j?.validators) ? j.validators : [];
+            const list = Array.isArray(j?.validators) ? j.validators.filter(entry => entry.status === "Active") : [];
             setValidators(list);
             // Auto-select the first validator if nothing's picked yet,
             // for a smoother first-time UX.
@@ -149,37 +149,32 @@ export function Staking() {
             return;
         }
         let amountMicro = 0n;
-        if (action === "delegate" || action === "undelegate") {
-            const parsed = parseLgnInput(amountLgn);
-            if (action === "delegate") {
-                if (parsed == null || parsed <= 0n) {
-                    setErr("Ошибка: сумма должна быть положительным числом.");
-                    return;
-                }
-            } else {
-                // undelegate accepts 0 (full-position) or a positive amount.
-                if (parsed != null && parsed > 0n) amountMicro = parsed;
+        if (action === "delegate") {
+            if (!validators.some(entry => entry.rid === validator)) {
+                setErr("Выберите активного валидатора из списка сети.");
+                return;
             }
-            if (parsed != null) amountMicro = parsed;
+            amountMicro = parseLgnInput(amountLgn);
+            if (amountMicro == null || amountMicro <= 0n) {
+                setErr("Ошибка: сумма должна быть положительным числом.");
+                return;
+            }
         }
 
-        // Centralised verify modal (Sprint S8). Action submit path
-        // below is byte-identical to the prior local-modal version.
-        const showAmount = action === "delegate" || action === "undelegate";
         const fields = [
             { label: "Действие", value: ACTION_LABELS[action] ?? action },
             { label: "Отправитель", value: shortRid(fromRid, 10, 10), mono: true },
             { label: "Валидатор", value: validator, mono: true },
         ];
-        if (showAmount && amountMicro > 0n) {
+        if (action === "delegate") {
             fields.push({ label: "Сумма", value: formatLgn(amountMicro) });
         }
-        const undelegateZero = action === "undelegate" && amountMicro === 0n;
+        const fullWithdrawal = action === "undelegate";
         const ok = await confirmAction({
             kind: "Подтвердите операцию",
             fields,
-            note: undelegateZero
-                ? `Сумма не указана — снятие применится ко всей позиции (cooldown ${STAKE_COOLDOWN_BLOCKS} блоков).`
+            note: fullWithdrawal
+                ? `Снятие применится ко всей позиции (cooldown ${STAKE_COOLDOWN_BLOCKS} блоков).`
                 : null,
             noteKind: "warn",
             confirmLabel: "Подтвердить",
@@ -313,7 +308,7 @@ export function Staking() {
                 value=${amountLgn}
                 onInput=${setAmountLgn}
                 placeholder="например 10 или 1.5"
-                hint="1 LGN = 1 000 000 micro-LGN. Для Claim/Harvest сумма не нужна."
+                hint="1 LGN = 1 000 000 micro-LGN. Сумма используется только при делегировании."
                 inputmode="decimal"
                 autocomplete="off"
             />
@@ -323,7 +318,7 @@ export function Staking() {
                     Положить
                 <//>
                 <${Button} kind="secondary" busy=${busy} onClick=${() => runAction("undelegate")}>
-                    Снять (cooldown ${STAKE_COOLDOWN_BLOCKS} блоков)
+                    Снять всю позицию (cooldown ${STAKE_COOLDOWN_BLOCKS} блоков)
                 <//>
                 <${Button} kind="secondary" busy=${busy} onClick=${() => runAction("claim")}>
                     Забрать после cooldown

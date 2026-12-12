@@ -58,11 +58,12 @@ export function Send() {
     const [err, setErr] = useState(null);
     const [okTxid, setOkTxid] = useState(null);
 
-    const [addressMode, setAddressMode] = useState("legacy");
+    const [selectedAddressMode, setAddressMode] = useState(null);
     const [hybridBalance, setHybridBalance] = useState(null);
     const enabled = app.head?.hybrid_payment_addresses === true;
     const committedEnabled = app.head?.committed_payment_addresses === true;
     const keys = app.session?.secrets;
+    const addressMode = selectedAddressMode ?? (committedEnabled ? "committed" : enabled ? "hybrid" : "legacy");
     const committed = addressMode === "committed" && committedEnabled && Boolean(keys?.mlDsaPk);
     const hybrid = committed || (addressMode === "hybrid" && enabled && Boolean(keys?.mlDsaPk));
     const fromRid = committed ? committedPaymentRid(keys.ed25519Pub, keys.mlDsaPk)
@@ -113,6 +114,10 @@ export function Send() {
         setOkTxid(null);
         if (!app.chain || !app.session) {
             setErr("Кошелёк заблокирован.");
+            return;
+        }
+        if (!app.head) {
+            setErr("Дождитесь получения параметров сети.");
             return;
         }
         if (active.current) return;
