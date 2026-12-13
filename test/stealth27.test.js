@@ -2,7 +2,7 @@ import {it, expect, vi, afterEach} from "vitest";
 import {secretsFromMnemonic, generateMnemonic} from "../src/derive.js";
 import {committedPaymentRid} from "../src/tx.js";
 import {signPinnedPayment,checkSignedPayment} from "../src/payment_policy.js";
-import {account27, address27, reserve27, dispose27, invite27, inviteCode27, seal27, open27, scan27} from "../src/stealth27.js";
+import {account27, address27, reserve27, dispose27, invite27, inviteCode27, seal27, open27, scan27, matchReceipt28} from "../src/stealth27.js";
 const phrase=generateMnemonic(),root=secretsFromMnemonic(phrase),other=secretsFromMnemonic(generateMnemonic());
 const d="26".repeat(32), second="ee".repeat(32), chainId="logos-lrb21-test-"+"2e".repeat(16);
 const addr=k=>committedPaymentRid(k.ed25519Pub,k.mlDsaPk);
@@ -90,4 +90,17 @@ it("requests a certificate by height even with no local match, and never selects
         expect(blockProof).toHaveBeenCalledWith(1);
         expect(finality).not.toHaveBeenCalled();
     }
+});
+
+it("rejects incomplete or oversized files without deriving a recipient",async()=>{
+    const args={root,domain:d,chainId,first:1,last:3};
+    for (const file of [new Blob(["{}"]),new Blob([new Uint8Array(2*1024*1024+1)]),
+        new Blob([JSON.stringify({height:1,txid:"aa".repeat(32),to:address27(root,d,1)})])])
+        await expect(matchReceipt28({...args,file})).rejects.toThrow();
+});
+it("checks cancellation after waiting for the next public read",async()=>{
+    let valid=true, pages=0;
+    const chain={publicBlocks:async()=>{pages++;setTimeout(()=>{valid=false},30);return {blocks:[{height:1,txs:[]}]}}};
+    await expect(scan27({root,domain:d,chainId,chain,first:1,last:1,from:1,to:2,current:()=>valid})).rejects.toThrow();
+    expect(pages).toBe(1);
 });

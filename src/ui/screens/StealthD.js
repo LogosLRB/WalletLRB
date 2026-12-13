@@ -4,7 +4,7 @@ import { html } from "../htm.js";
 import { Button, Card, CopyPill, Notice, formatLgn } from "../components.js";
 import { getAppState, setAppState, useAppState } from "../state.js";
 import { protectedAccount } from "../../payment_policy.js";
-import { address27, dispose27, reserve27, invite27, inviteCode27, seal27, open27, scan27 } from "../../stealth27.js";
+import { address27, dispose27, reserve27, invite27, inviteCode27, seal27, open27, scan27, matchReceipt28 } from "../../stealth27.js";
 import { Send } from "./Send.js";
 
 const integer = (v, min = 1) => {
@@ -36,6 +36,7 @@ export function StealthD() {
     const [spend, setSpend] = useState(null), [pay, setPay] = useState("");
     const [first, setFirst] = useState("1"), [last, setLast] = useState("8");
     const [from, setFrom] = useState(""), [to, setTo] = useState("");
+    const [receipt, setReceipt] = useState(null);
     const [scan, setScan] = useState(null), [progress, update] = useState("");
     const running = useRef(false), alive = useRef(false), invite = useRef(null), expiry = useRef(null);
     const valid = () => alive.current && !!session && getAppState().session === session && getAppState().chain === chain;
@@ -49,7 +50,7 @@ export function StealthD() {
     };
     useEffect(() => {
         alive.current = true;
-        ready(null); setSpend(null); setPay(""); setTicket(null); setScan(null);
+        ready(null); setReceipt(null); setSpend(null); setPay(""); setTicket(null); setScan(null);
         setQuestion(""); setResponse(""); setOffer(""); setSealed(""); setIndex(""); setCursor("");
         fail(""); update(""); running.current = false; lock(false);
         if (chain && session) (async () => {
@@ -116,6 +117,22 @@ export function StealthD() {
         a.click();
         setTimeout(() => URL.revokeObjectURL(url), 30000);
     };
+    const inspect = e => {
+        const file = e.currentTarget.files?.[0];
+        e.currentTarget.value = "";
+        if (!file) return;
+        return run(async () => {
+            setReceipt(null);
+            const pin = import.meta.env.VITE_LOGOS_SEAT25_PIN, at = import.meta.env.VITE_LOGOS_SEAT25_ACTIVATION;
+            const seat = pin === undefined && at === undefined ? null : { pin, activation:Number(at) };
+            const range = { first:integer(first), last:integer(last) };
+            try {
+                const r = await matchReceipt28({file,root:session.secrets,domain,chainId:net.chainId,
+                    ...range,seat,current:valid});
+                if (valid()) setReceipt(r);
+            } catch { throw Error("Квитанция не прошла проверку. Проверьте сеть, файл и диапазон номеров."); }
+        })();
+    };
     const search = run(async () => {
         setScan(null);
         const pin = import.meta.env.VITE_LOGOS_SEAT25_PIN, at = import.meta.env.VITE_LOGOS_SEAT25_ACTIVATION;
@@ -178,6 +195,17 @@ export function StealthD() {
             Проверка входящих не гарантирует полноту истории или текущий остаток.</p>
             ${input("Первый номер", first, setFirst, busy)}
             ${input("Последний номер", last, setLast, busy)}
+            <p>Если есть файл квитанции, сравните его с этими номерами на устройстве.
+            Проверка файла не обращается к серверу. Она подтверждает перевод в блоке, но не текущий баланс.
+            Загружайте только публичные квитанции. Не выбирайте резервную копию кошелька.</p>
+            <label class="field"><span class="field-label">Проверить квитанцию на устройстве (JSON до 2 МиБ)</span>
+                <input type="file" accept=".json,application/json" data-once="receipt" disabled=${busy}
+                    onChange=${inspect} /></label>
+            ${receipt && html`<p role="status" data-once="checked">
+                ${receipt.match===null ? "Квитанция действительна. Совпадений нет" : "Подтверждён перевод на разовый адрес № "+receipt.match}
+                · номера ${receipt.first}–${receipt.last} · блок ${receipt.height} · ${formatLgn(receipt.amount)}
+                <code class="rid-full">${receipt.txid}</code></p>`}
+            <p>Для поиска по сети укажите диапазон блоков.</p>
             ${input("От блока", from, setFrom, busy)}
             ${input("До блока", to, setTo, busy)}
             <${Button} disabled=${busy} onClick=${search}>Проверить входящие<//>

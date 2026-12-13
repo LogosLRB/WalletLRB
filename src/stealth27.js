@@ -142,6 +142,27 @@ export function recordFromHeight(envelope, block, tx) {
     return {txid:tx.id,height,from:tx.from,to:tx.to,amount:tx.amount,
         nonce:tx.nonce,timestamp_ms:block.timestamp_ms,proof};
 }
+// A receipt is public, untrusted input. Never trust a wallet number from the file.
+// No RPC, no signing, no automatic balance refresh or new address allocation.
+export async function matchReceipt28({file,root,domain,chainId,first,last,seat=null,current=()=>true}) {
+    n32(first); n32(last); salt(domain);
+    requireOK(current() && last>=first && last-first<64 && file instanceof Blob &&
+        file.size>0 && file.size<=2*1024*1024);
+    const record = JSON.parse(new TextDecoder("utf-8",{fatal:true}).decode(await file.arrayBuffer()));
+    requireOK(current() && record && typeof record.txid==="string" &&
+        /^[a-f0-9]{64}$/.test(record.txid) && Number.isSafeInteger(record.height) && record.height>0);
+    const result = verifyFinality(record,{chain:chainId,domain,txid:record.txid,height:record.height,seat});
+    requireOK(result.verified);
+    let match=null;
+    for(let i=first;i<=last;i++){
+        requireOK(current());
+        if (address27(root,domain,i)===result.to) match=i;
+        if((i-first)%4===3)await new Promise(r=>setTimeout(r,0));
+    }
+    requireOK(current());
+    return {match,first,last,txid:result.txid,height:result.height,amount:result.amount};
+}
+
 export async function scan27({chain,root,domain,chainId,first,last,from,to,seat,current=()=>true,onPage=()=>{}}){
     n32(first);n32(last);salt(domain);
     requireOK(last>=first&&last-first<64&&Number.isSafeInteger(from)&&Number.isSafeInteger(to)&&from>0&&to>=from&&to-from<500);
@@ -151,10 +172,19 @@ export async function scan27({chain,root,domain,chainId,first,last,from,to,seat,
         expected.set(address27(root,domain,i),i);
         if((i-first)%4===3)await new Promise(r=>setTimeout(r,0));
     }
+    // Each block proof may also require a public page. Respect PublicRead
+    // (2/s). The schedule depends on the public sequence, never on a match.
+    let requested=false;
+    const pace=async()=>{
+        if (requested) await new Promise(r=>setTimeout(r,550));
+        requireOK(current());
+        requested=true;
+    };
     let h=from, populated=0;
     while(h<=to){
         requireOK(current());
         const limit=Math.min(to-h+1,50);
+        await pace();
         const {blocks}=await chain.publicBlocks(h,limit);
         requireOK(current()&&Array.isArray(blocks)&&blocks.length>0&&blocks.length<=limit);
         for(const b of blocks){
@@ -162,6 +192,7 @@ export async function scan27({chain,root,domain,chainId,first,last,from,to,seat,
             if (b.txs.length) {
                 // A fixed resource bound, never a fallback to selective queries.
                 if (++populated>32) throw new RangeError("Разделите диапазон на части до 32 непустых блоков.");
+                await pace();
                 const envelope=await chain.blockProof(h);
                 requireOK(current());
                 for(const tx of b.txs){
