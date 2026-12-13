@@ -132,8 +132,16 @@ export async function open27(d,inv,answer){
         return committedPaymentRid(a,b);
     }finally{inv.busy=false;dh?.fill(0);ss?.fill(0);pk?.fill(0)}
 }
-// Match public blocks locally. A missing page, invalid receipt or inconclusive RPC
-// does not prove a zero balance. Only matching IDs are requested for certification.
+// A page request and one certificate per non-empty height, independent of the
+// receiving addresses. Incomplete pages never establish a zero balance.
+// This is an inclusion check. Public block listing does not prove completeness.
+export function recordFromHeight(envelope, block, tx) {
+    const {proof,height}=envelope;
+    requireOK(height===block.height && proof?.format==="round21-v1" &&
+        typeof proof.value==="string" && proof.value.length<=512*1024);
+    return {txid:tx.id,height,from:tx.from,to:tx.to,amount:tx.amount,
+        nonce:tx.nonce,timestamp_ms:block.timestamp_ms,proof};
+}
 export async function scan27({chain,root,domain,chainId,first,last,from,to,seat,current=()=>true,onPage=()=>{}}){
     n32(first);n32(last);salt(domain);
     requireOK(last>=first&&last-first<64&&Number.isSafeInteger(from)&&Number.isSafeInteger(to)&&from>0&&to>=from&&to-from<500);
@@ -143,7 +151,7 @@ export async function scan27({chain,root,domain,chainId,first,last,from,to,seat,
         expected.set(address27(root,domain,i),i);
         if((i-first)%4===3)await new Promise(r=>setTimeout(r,0));
     }
-    let h=from;
+    let h=from, populated=0;
     while(h<=to){
         requireOK(current());
         const limit=Math.min(to-h+1,50);
@@ -151,14 +159,20 @@ export async function scan27({chain,root,domain,chainId,first,last,from,to,seat,
         requireOK(current()&&Array.isArray(blocks)&&blocks.length>0&&blocks.length<=limit);
         for(const b of blocks){
             requireOK(current()&&b.height===h&&Array.isArray(b.txs));
-            for(const tx of b.txs){
-                const index=expected.get(tx.to);
-                if(index===undefined)continue;
-                requireOK(/^[a-f0-9]{64}$/.test(tx.id)&&!seen.has(tx.id));
-                const r=await chain.finality(tx.id);
-                const q=verifyFinality(r,{chain:chainId,domain,txid:tx.id,height:h,seat});
-                requireOK(current()&&q.verified&&q.to===tx.to&&q.from===tx.from&&q.amount===tx.amount&&q.block===b.block_hash);
-                seen.add(tx.id);rows.push({index,height:h,amount:q.amount,txid:q.txid});
+            if (b.txs.length) {
+                // A fixed resource bound, never a fallback to selective queries.
+                if (++populated>32) throw new RangeError("Разделите диапазон на части до 32 непустых блоков.");
+                const envelope=await chain.blockProof(h);
+                requireOK(current());
+                for(const tx of b.txs){
+                    requireOK(/^[a-f0-9]{64}$/.test(tx.id)&&!seen.has(tx.id));
+                    const record=recordFromHeight(envelope,b,tx);
+                    const q=verifyFinality(record,{chain:chainId,domain,txid:tx.id,height:h,seat});
+                    requireOK(current()&&q.verified&&q.to===tx.to&&q.from===tx.from&&q.amount===tx.amount&&q.block===b.block_hash);
+                    seen.add(tx.id);
+                    const index=expected.get(q.to);
+                    if(index!==undefined)rows.push({index,height:h,amount:q.amount,txid:q.txid,record});
+                }
             }
             h++;
         }

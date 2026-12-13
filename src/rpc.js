@@ -108,6 +108,12 @@ export class ChainClient {
         this.bridgeKey = key && typeof key === "string" ? key : null;
     }
 
+    /** Public Testnet D certificate by height. No transaction or address selector. */
+    async blockProof(height) {
+        if (!Number.isSafeInteger(height) || height < 1) throw new TypeError("Invalid block height");
+        return this.#getJson("/block-proof/" + height);
+    }
+
     async finality(id) {
         if (typeof id !== "string" || !/^[0-9a-f]{64}$/.test(id)) throw new TypeError("Invalid payment ID");
         return this.#getJson("/finality/" + id);

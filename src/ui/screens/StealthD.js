@@ -106,6 +106,16 @@ export function StealthD() {
         const result = await open27(domain, invite.current, sealed);
         if (valid()) { discard(); setPay(result); setOffer(""); setSealed(""); }
     });
+    const saveReceipt = row => {
+        if (!valid()) return;
+        const file = new Blob([JSON.stringify(row.record)], {type:"application/json"});
+        const url = URL.createObjectURL(file);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = "logos-receipt-" + row.height + ".json";
+        a.click();
+        setTimeout(() => URL.revokeObjectURL(url), 30000);
+    };
     const search = run(async () => {
         setScan(null);
         const pin = import.meta.env.VITE_LOGOS_SEAT25_PIN, at = import.meta.env.VITE_LOGOS_SEAT25_ACTIVATION;
@@ -120,7 +130,9 @@ export function StealthD() {
             const rows = await scan27({ chain, root:session.secrets, domain, chainId:net.chainId, seat, ...range,
                 current:valid, onPage:h => { if (valid()) update("Проверен блок " + h); } });
             if (valid()) setScan(rows);
-        } catch { throw Error("Поиск не завершён. Блоки или доказательства недоступны либо не прошли проверку."); }
+        } catch (err) {
+            if (err instanceof RangeError && err.message.startsWith("Разделите диапазон")) throw err;
+            throw Error("Поиск не завершён. Блоки или доказательства недоступны либо не прошли проверку."); }
     });
     const warn = html`<${Notice} kind="warn">Опытный режим · только тестовые LGN. Видны отправитель,
         разовый адрес, сумма, время и последующие расходы. Запросы к серверу могут связать адреса.
@@ -161,7 +173,8 @@ export function StealthD() {
             <${Button} kind="secondary" disabled=${busy || !index} onClick=${restore}>Показать прежний адрес<//>
         <//>
         <${Card} title="Найти входящие платежи">
-            <p>Сопоставление на устройстве. Сервер увидит номера блоков и запросы доказательств совпавших переводов.
+            <p>Сервер видит диапазон и высоты всех непустых блоков. Адреса и номера совпадений при поиске остаются на устройстве.
+            За один поиск можно проверить до 32 непустых блоков. Квитанция содержит публичные данные всего блока.
             Проверка входящих не гарантирует полноту истории или текущий остаток.</p>
             ${input("Первый номер", first, setFirst, busy)}
             ${input("Последний номер", last, setLast, busy)}
@@ -169,10 +182,12 @@ export function StealthD() {
             ${input("До блока", to, setTo, busy)}
             <${Button} disabled=${busy} onClick=${search}>Проверить входящие<//>
             <p role="status">${progress}</p>
-            ${scan && html`<p>Блоки ${scan.from}–${scan.to}, номера ${scan.first}–${scan.last}.
+            ${scan && html`<a href="/explorer/#local" rel="noreferrer" target="_blank">Проверить файл в эксплорере</a>
+                <p>Блоки ${scan.from}–${scan.to}, номера ${scan.first}–${scan.last}.
                 Подтверждено входящих переводов · ${scan.rows.length}</p>
                 ${scan.rows.map(r=>html`<p key=${r.txid}>№ ${r.index} · блок ${r.height} · ${formatLgn(r.amount)}
-                    <code class="rid-full">${r.txid}</code></p>`)}`}
+                    <code class="rid-full">${r.txid}</code>
+                    <${Button} kind="secondary" onClick=${()=>saveReceipt(r)}>Сохранить квитанцию<//></p>`)}`}
         <//>
     </div>`;
 }

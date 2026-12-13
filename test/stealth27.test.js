@@ -78,3 +78,16 @@ it("requires a verified receipt before reporting a matching transfer",async()=>{
     const chain={publicBlocks:async()=>({blocks:[{height:1,txs:[tx]}]}),finality:async()=>null};
     await expect(scan27({root,domain:d,chainId,first:1,last:1,from:1,to:1,chain})).rejects.toThrow();
 });
+
+it("requests a certificate by height even with no local match, and never selects a tx over RPC",async()=>{
+    const tx={id:"cc".repeat(32),to:address27(other,d,1)};
+    const span={root,domain:d,chainId,first:1,last:1,from:1,to:1};
+    for (const recipient of [root,other]){
+        const blockProof=vi.fn(async()=>null);
+        const finality=vi.fn();
+        const chain={publicBlocks:async()=>({blocks:[{height:1,txs:[tx]}]}),blockProof,finality};
+        await expect(scan27({...span,root:recipient,chain})).rejects.toThrow();
+        expect(blockProof).toHaveBeenCalledWith(1);
+        expect(finality).not.toHaveBeenCalled();
+    }
+});
