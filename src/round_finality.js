@@ -1,4 +1,4 @@
-// Fixed four-member LOGOS Testnet21 only. Neither endpoint responses nor a
+// Four-seat LOGOS Testnet21 only. Neither endpoint responses nor a
 // certificate may choose the release pin. No key material or node access is
 // needed to verify a downloaded receipt. This does not replay account state.
 import { blake3 } from "@noble/hashes/blake3";
@@ -42,6 +42,47 @@ function dual(message, ed, pq, classical, postQuantum) {
     check(verifyPq(postQuantum, message, pq));
 }
 
+// The activation height and plan digest come from the trusted release. Only
+// a signed change of one seat is supported. Never learn a pin from the RPC.
+function seatPolicy(raw, trusted, height, domain, members, committee, feed) {
+    if (trusted == null) {
+        check(raw === undefined);
+        return null;
+    }
+    const { activation, pin } = trusted;
+    check(id(pin) && natural(activation) && activation > 0 && activation % 233 === 0);
+    if (raw === undefined && height < activation) return null;
+    const { plan, outgoing, incoming } = wire(raw, 256 * 1024);
+    const tag = "LOGOS/TESTNET25/SEAT/v1";
+    check(bytesToHex(hash(encode([tag, plan]))) === pin &&
+        plan.domain === domain && plan.activation === activation &&
+        natural(plan.anchor) && plan.anchor > 0 && plan.anchor < activation &&
+        id(plan.block) && natural(plan.slot) && plan.slot < 4);
+    const { ed, ml } = plan.incoming;
+    const next = { classical:bytes(ed, 32), pq:bytes(ml, PQ_PK_BYTES) };
+    for (const other of [...members, ...feed.sources.map(s => s.id)]) {
+        check(encode(ed) !== encode(other.ed) && encode(ml) !== encode(other.ml));
+    }
+    const after = committee.slice();
+    after[plan.slot] = next;
+    for (const [phase, approvals, group] of [["outgoing",outgoing,committee],["incoming",incoming,after]]) {
+        check(Array.isArray(approvals) && approvals.length >= 3 && approvals.length <= 4);
+        const seen = new Set();
+        for (const { voter, sig } of approvals) {
+            check(natural(voter) && voter < 4 && !seen.has(voter));
+            seen.add(voter);
+            const { classical, pq } = group[voter];
+            dual(utf8.encode(encode([tag, pin, phase, voter])), classical, pq,
+                bytes(sig.ed, 64), bytes(sig.ml, PQ_SIG_BYTES));
+        }
+        check(seen.has(plan.slot));
+    }
+    if (height < activation) return null;
+    members[plan.slot] = { ed, ml };
+    committee[plan.slot] = next;
+    return pin;
+}
+
 function verify(record, expected) {
     const { txid, domain, chain, height } = expected;
     check(id(txid) && id(domain) && typeof chain === "string" &&
@@ -64,6 +105,7 @@ function verify(record, expected) {
         return { classical, pq };
     });
     for (const key of ["classical", "pq"]) check(new Set(committee.map(m => bytesToHex(m[key]))).size === 4);
+    const plan = seatPolicy(record.proof.handoff, expected.seat, height, domain, members, committee, feed);
     const proposal = wire(value, 512 * 1024);
     const b = proposal.block;
     check(b.height === height && id(b.block_hash) && typeof b.prev_hash === "string" &&
@@ -84,8 +126,10 @@ function verify(record, expected) {
     check(committedPaymentRid(ed, pq) === tx.from && computeTxId(body) === txid);
     dual(canonicalForSigning(body), ed, pq, bytes(tx.signature, 64), hex(tx.pq_signature, PQ_SIG_BYTES));
     const epoch = Math.floor(height / 233);
-    const context = Array.from(hash(encode(["LOGOS/LAB12/ROUND", Array.from(hexToBytes(domain)),
-        members, feed, epoch, height, b.prev_hash])));
+    const contextBody = [plan ? "LOGOS/TESTNET25/ROUNDS/v1" : "LOGOS/LAB12/ROUND",
+        Array.from(hexToBytes(domain)), members, feed, epoch, height, b.prev_hash];
+    if (plan) contextBody.push(plan);
+    const context = Array.from(hash(encode(contextBody)));
     const digest = Array.from(hash(value));
     const seen = new Set();
     const round = votes[0].round;
@@ -112,7 +156,10 @@ export function verifyFinality(record, expected) {
 export function checkReleaseReceipt(record, txid, height, domain) {
     if (import.meta.env?.VITE_LOGOS_TESTNET21 !== "1" ||
         domain !== import.meta.env.VITE_BOUND_PAYMENT_DOMAIN) return { verified: false };
-    return verifyFinality(record, { txid, height, domain, chain: import.meta.env.VITE_BOUND_PAYMENT_CHAIN_ID });
+    const pin = import.meta.env.VITE_LOGOS_SEAT25_PIN;
+    const at = import.meta.env.VITE_LOGOS_SEAT25_ACTIVATION;
+    const seat = pin === undefined && at === undefined ? null : { pin, activation: Number(at) };
+    return verifyFinality(record, { txid, height, domain, chain: import.meta.env.VITE_BOUND_PAYMENT_CHAIN_ID, seat });
 }
 
 export function checkLedgerReceipt(record, txid, height) {

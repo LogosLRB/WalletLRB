@@ -81,3 +81,20 @@ it.each([
     const r=structuredClone(record),e={...expected}; change(r,e);
     expect(verifyFinality(r,e)).toEqual({verified:false});
 });
+it("requires a release anchor even if a remote supplies an apparent rotation",()=>{
+    const r=structuredClone(record);
+    r.proof.handoff="{}";
+    expect(verifyFinality(r,expected)).toEqual({verified:false});
+});
+it("keeps historical receipts and enforces a scheduled boundary even on missing evidence",()=>{
+    const seat={pin:"23".repeat(32),activation:233};
+    for (const [h,epoch,ok] of [[232,0,true],[233,1,false],[466,2,false]]) {
+        const x=sample(h,epoch);
+        expect(verifyFinality(x.record,{...x.expected,seat}).verified).toBe(ok);
+    }
+});
+it("rejects incomplete or non-boundary policy",()=>{
+    for (const seat of [{pin:"23".repeat(32)}, {activation:466},{activation:467,pin:"ab".repeat(32)}]) {
+        expect(verifyFinality(record,{...expected,seat}).verified).toBe(false);
+    }
+});
