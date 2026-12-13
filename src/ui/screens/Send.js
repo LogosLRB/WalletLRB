@@ -24,6 +24,7 @@ import { getAppState, setAppState, useAppState } from "../state.js";
 import { ridFromSession } from "../app.js";
 import * as walletStore from "../../wallet_store.js";
 import { sendStealthValue, RecipientNotRegisteredError } from "../../stealth_send.js";
+import { checkReleaseReceipt } from "../../round_finality.js";
 import { computeTxId } from "../../canonical.js";
 import { protectedAccount, signPinnedPayment, paymentReceipt } from "../../payment_policy.js";
 import { committedAddressPrefix, hybridPaymentRid, signLgnTransferV559 } from "../../tx.js";
@@ -69,6 +70,11 @@ export function Send() {
         rejected: "Узел отклонил перевод.",
         expired: "Срок ожидания истёк. Проверьте историю перед повтором.",
         unknown: "Статус пока не подтверждён. Не отправляйте перевод повторно до проверки.",
+        verified: "Кошелёк проверил финализацию в блоке " + receipt?.height +
+            ". Двойные подписи валидаторов " + receipt?.count + " из 4.",
+        mismatch: "Сертификат не прошёл проверку. Сверьте историю перед повтором.",
+        unchecked: "Узел подтвердил финализацию в блоке " + receipt?.height +
+            ". Кошелёк не получил сертификат. Проверьте историю перед повтором.",
         finalized: "Узел подтвердил финализацию в блоке " + receipt?.height + ".",
     }[receipt?.state ?? "pending"];
     useEffect(() => {
@@ -80,6 +86,20 @@ export function Send() {
                 const current = await app.chain.txStatus(okTxid);
                 const head = await app.chain.head();
                 status = paymentReceipt(okTxid, ticket.domain, current, head);
+                if (testnet21 && status.state === "finalized") {
+                    let record;
+                    try { record = await app.chain.finality(okTxid); }
+                    catch { /* An older node cannot supply a certificate. */ }
+                    if (cancelled) return;
+                    if (!record) {
+                        status = { ...status, state: "unchecked", terminal: false };
+                    } else {
+                        const checked = checkReleaseReceipt(record, okTxid, status.height, ticket.domain);
+                        status = checked.verified
+                            ? { ...status, state: "verified", count: checked.voters.length }
+                            : { ...status, state: "mismatch" };
+                    }
+                }
             } catch {
                 status = { state: "unknown", terminal: false };
             }
@@ -433,7 +453,7 @@ export function Send() {
             </div>
         <//>
 
-        ${okTxid ? html`<${Card} title="Статус перевода" kind=${receipt?.state === "finalized" ? "success" : undefined}>
+        ${okTxid ? html`<${Card} title="Статус перевода" kind=${receipt?.state === (testnet21 ? "verified" : "finalized") ? "success" : undefined}>
             <p role="status">${label}</p>
             <div class="kv-row">
                 <span class="kv-label">TXID</span>

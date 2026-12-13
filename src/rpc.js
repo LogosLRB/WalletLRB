@@ -108,6 +108,11 @@ export class ChainClient {
         this.bridgeKey = key && typeof key === "string" ? key : null;
     }
 
+    async finality(id) {
+        if (typeof id !== "string" || !/^[0-9a-f]{64}$/.test(id)) throw new TypeError("Invalid payment ID");
+        return this.#getJson("/finality/" + id);
+    }
+
     async txStatus(id) {
         if (typeof id !== "string" || !/^[0-9a-f]{64}$/.test(id)) throw new TypeError("Invalid payment ID");
         return this.#getJson("/tx_status/" + id);

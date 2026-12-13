@@ -1,0 +1,83 @@
+import { it, expect, vi, afterEach } from "vitest";
+import { keygen as ed, sign as classical } from "../src/crypto/ed25519.js";
+import { keygen as pq, sign as postQuantum } from "../src/crypto/ml_dsa.js";
+import { committedPaymentRid, signCommittedPayment } from "../src/tx.js";
+import { computeTxId } from "../src/canonical.js";
+import { checkLedgerReceipt, verifyFinality } from "../src/round_finality.js";
+import { blake3 } from "@noble/hashes/blake3";
+import { bytesToHex, hexToBytes } from "@noble/hashes/utils";
+
+const chain = "logos-lrb21-test-" + "aa".repeat(16);
+const pair = () => ({ a: ed(), b: pq() });
+const id = k => committedPaymentRid(k.a.publicKey, k.b.publicKey);
+const keys = Array.from({length: 4}, pair), A = pair(), B = pair();
+const members = keys.map(k => ({ed: [...k.a.publicKey], ml: [...k.b.publicKey]}));
+const allocation = {chain_id: chain, validators: keys.map(k => ({pubkey_hex: bytesToHex(k.a.publicKey)}))};
+const feed = {sources: members.map((id,group) => ({id,group}))};
+const wire = x => new TextEncoder().encode(JSON.stringify(x));
+const profile = ["LOGOS/TESTNET21/GENESIS/v1","4/3+dual-from-1",allocation,members,feed,id(A),true,0,8,0];
+const network = blake3(wire(profile)), domain = bytesToHex(network);
+function sample(height=233,epoch=1) {
+    const signed = signCommittedPayment({from:id(A),to:id(B),amount:17,fee:783,nonce:1,networkDomain:domain,
+        ed25519Seed:A.a.secretKey,mlDsaPk:A.b.publicKey,mlDsaSk:A.b.secretKey});
+    const txid = computeTxId({...signed,pq_public_key:A.b.publicKey});
+    const record = { txid, height, from:id(A),to:id(B),amount:17,nonce:1,timestamp_ms:13 };
+    const tx = {id:txid,from:id(A),to:id(B),amount:17,nonce:1,public_key:[...A.a.publicKey],
+        signature:[...hexToBytes(signed.sig_hex)],fee:783,network_domain:domain,bundle_verified:false,
+        pq_public_key:signed.pq_pk_hex,pq_signature:signed.pq_sig_hex};
+    const block = {height,prev_hash:"77".repeat(32),block_hash:"33".repeat(32),timestamp_ms:13,txs:[tx]};
+    const proposal = {block, observations:[]};
+    const context = [...blake3(wire(["LOGOS/LAB12/ROUND",[...network],members,feed,epoch,height,block.prev_hash]))];
+    const value = [...blake3(wire(proposal))];
+    const votes = keys.map((k,voter) => {
+        const message = wire([context,7,"Precommit",value,voter]);
+        return {round:7,step:"Precommit",value,voter,sig:{
+            ed:[...classical(message,k.a.secretKey)], ml:[...postQuantum(message,k.b.secretKey)]}};
+    });
+    record.proof = {format:"round21-v1",genesis:JSON.stringify(profile),value:JSON.stringify(proposal),votes};
+    return {record, expected:{txid,domain,chain,height}};
+}
+const { record, expected } = sample();
+afterEach(()=>vi.unstubAllEnvs());
+it("verifies all three or four dual precommits for a local transfer",()=>{
+    for (const n of [3,4]) {
+        const r = structuredClone(record);
+        r.proof.votes.length=n;
+        expect(verifyFinality(r,expected)).toMatchObject({verified:true,height:233,amount:17});
+    }
+});
+it("checks the build pin separately from the received genesis",()=>{
+    vi.stubEnv("VITE_LOGOS_TESTNET21","1");
+    vi.stubEnv("VITE_BOUND_PAYMENT_DOMAIN",domain);
+    vi.stubEnv("VITE_BOUND_PAYMENT_CHAIN_ID",chain);
+    expect(checkLedgerReceipt(record,expected.txid,233).verified).toBe(true);
+    vi.stubEnv("VITE_BOUND_PAYMENT_DOMAIN","22".repeat(32));
+    expect(checkLedgerReceipt(record,expected.txid,233).verified).toBe(false);
+});
+it("handles an epoch transition",()=>{
+    for (const [h,epoch,ok] of [[232,0,true],[233,0,false],[466,2,true]]) {
+        const x=sample(h,epoch);
+        expect(verifyFinality(x.record,x.expected).verified).toBe(ok);
+    }
+});
+it.each([
+    ["no certificate", r=>delete r.proof],
+    ["inconsistent amount", r=>r.amount++],
+    ["unrelated block", r=>r.height++],
+    ["wrong domain", (r,e)=>e.domain="aa".repeat(32)],
+    ["wrong chain", (r,e)=>e.chain=chain+"c"],
+    ["wrong transaction", (r,e)=>e.txid="00".repeat(32)],
+    ["different trust root", r=>r.proof.genesis=r.proof.genesis.replace("4/3","4/2")],
+    ["different value", r=>r.proof.value=r.proof.value.replace("77","78")],
+    ["two signatures", r=>r.proof.votes.length=2],
+    ["duplicate voter", r=>r.proof.votes[3]=r.proof.votes[0]],
+    ["missing ML-DSA", r=>delete r.proof.votes[0].sig.ml],
+    ["missing Ed25519", r=>delete r.proof.votes[0].sig.ed],
+    ["different Ed25519", r=>r.proof.votes[0].sig.ed[0]^=1],
+    ["different ML-DSA", r=>r.proof.votes[0].sig.ml[0]^=1],
+    ["incomplete step", r=>r.proof.votes[0].step="Prevote"],
+    ["disagreeing round", r=>r.proof.votes[1].round++],
+])("rejects %s",(_,change)=>{
+    const r=structuredClone(record),e={...expected}; change(r,e);
+    expect(verifyFinality(r,e)).toEqual({verified:false});
+});
