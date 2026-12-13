@@ -1,0 +1,178 @@
+// Optional synthetic Testnet profile only. No account data in hashes or URLs.
+import { useState, useEffect, useRef } from "preact/hooks";
+import { html } from "../htm.js";
+import { Button, Card, CopyPill, Notice, formatLgn } from "../components.js";
+import { getAppState, setAppState, useAppState } from "../state.js";
+import { protectedAccount } from "../../payment_policy.js";
+import { address27, dispose27, reserve27, invite27, inviteCode27, seal27, open27, scan27 } from "../../stealth27.js";
+import { Send } from "./Send.js";
+
+const integer = (v, min = 1) => {
+    if (!/^(0|[1-9][0-9]{0,14})$/.test(v) || Number(v) < min)
+        throw Error("Укажите целый номер в допустимом диапазоне.");
+    return Number(v);
+};
+const exchangeTime = 15 * 60 * 1000;
+const input = (label, value, set, disabled) => html`<label class="field">
+    <span class="field-label">${label}</span>
+    <input class="field-input" type="text" inputmode="numeric" autocomplete="off"
+        value=${value} onInput=${e => set(e.target.value.trim())} disabled=${disabled} />
+</label>`;
+const message = (label, value, set, busy) => html`<label class="field">
+    <span class="field-label">${label}</span>
+    <textarea class="field-input" rows="3" maxlength="9000" value=${value} spellcheck=${false}
+        autocomplete="off" disabled=${busy} readOnly=${!set}
+        onInput=${set ? e => set(e.target.value.trim()) : undefined}></textarea>
+    ${!set && html`<${CopyPill} text=${value} label="Скопировать" />`}
+</label>`;
+
+export function StealthD() {
+    const { chain, session } = useAppState();
+    const [net, ready] = useState(null), [error, fail] = useState("");
+    const [busy, lock] = useState(false), [index, setIndex] = useState("");
+    const [cursor, setCursor] = useState(""), [ticket, setTicket] = useState(null);
+    const [question, setQuestion] = useState(""), [response, setResponse] = useState("");
+    const [offer, setOffer] = useState(""), [sealed, setSealed] = useState("");
+    const [spend, setSpend] = useState(null), [pay, setPay] = useState("");
+    const [first, setFirst] = useState("1"), [last, setLast] = useState("8");
+    const [from, setFrom] = useState(""), [to, setTo] = useState("");
+    const [scan, setScan] = useState(null), [progress, update] = useState("");
+    const running = useRef(false), alive = useRef(false), invite = useRef(null), expiry = useRef(null);
+    const valid = () => alive.current && !!session && getAppState().session === session && getAppState().chain === chain;
+    const discard = () => {
+        clearTimeout(expiry.current);
+        if (invite.current) {
+            invite.current.closed = true;
+            dispose27(invite.current);
+            invite.current = null;
+        }
+    };
+    useEffect(() => {
+        alive.current = true;
+        ready(null); setSpend(null); setPay(""); setTicket(null); setScan(null);
+        setQuestion(""); setResponse(""); setOffer(""); setSealed(""); setIndex(""); setCursor("");
+        fail(""); update(""); running.current = false; lock(false);
+        if (chain && session) (async () => {
+            const head = await chain.head();
+            if (!valid()) return;
+            const policy = protectedAccount(head, chain.paymentNetworkDomain, session.secrets);
+            if (!policy.address || head.chain_id !== import.meta.env.VITE_BOUND_PAYMENT_CHAIN_ID ||
+                !head.synthetic_only || head.threshold !== 3) throw Error();
+            setAppState({ head });
+            setFrom(String(Math.max(1, head.finalized - 49))); setTo(String(head.finalized));
+            ready({ session, chain, chainId: head.chain_id, domain: policy.domain });
+        })().catch(() => { if (valid()) fail("Не удалось подтвердить профиль Testnet. Вернитесь на главный экран и повторите."); });
+        return () => { alive.current = false; discard(); };
+    }, [session, chain]);
+    const good = net && net.session === session && net.chain === chain;
+    if (!good) return html`<div class="screen" role="status">${error || "Сверяем сеть…"}</div>`;
+    const domain = net.domain;
+    const run = action => async () => {
+        if (running.current || !valid()) return;
+        running.current = true; lock(true); fail("");
+        try { await action(); }
+        catch (e) { if (valid()) fail(e.message || "Операция не завершена."); }
+        finally { if (valid()) { running.current = false; lock(false); update(""); } }
+    };
+    const issue = run(async () => {
+        const after = integer(cursor, 0);
+        const code = question ? inviteCode27(question, domain) : null;
+        setTicket(null); setResponse("");
+        const i = await reserve27(session.secrets, domain, after);
+        if (!valid()) return;
+        setCursor(String(i));
+        const address = address27(session.secrets, domain, i);
+        const result = code ? await seal27(session.secrets, domain, i, question) : "";
+        if (valid()) {
+            setIndex(String(i)); setTicket({ index:i, address, code });
+            setResponse(result); setQuestion("");
+        }
+    });
+    const restore = run(() => {
+        const i = integer(index);
+        setTicket({ index:i, address:address27(session.secrets,domain,i) });
+        setResponse("");
+    });
+    const request = run(() => {
+        discard();
+        invite.current = invite27(domain);
+        setOffer(invite.current.request); setSealed("");
+        expiry.current = setTimeout(() => {
+            discard();
+            if (valid()) { setOffer(""); setSealed(""); fail("Запрос истёк. Создайте новый."); }
+        }, exchangeTime);
+    });
+    const receive = run(async () => {
+        const result = await open27(domain, invite.current, sealed);
+        if (valid()) { discard(); setPay(result); setOffer(""); setSealed(""); }
+    });
+    const search = run(async () => {
+        setScan(null);
+        const pin = import.meta.env.VITE_LOGOS_SEAT25_PIN, at = import.meta.env.VITE_LOGOS_SEAT25_ACTIVATION;
+        const seat = pin === undefined && at === undefined ? null : { pin, activation:Number(at) };
+        const range = { first:integer(first), last:integer(last), from:integer(from), to:integer(to) };
+        const head = await chain.head();
+        if (!valid()) return;
+        if (!protectedAccount(head, domain, session.secrets).address || range.to > head.finalized ||
+            range.last < range.first || range.to < range.from || range.last-range.first >= 64 ||
+            range.to-range.from >= 500) throw Error("Выберите до 64 номеров и до 500 финализированных блоков.");
+        try {
+            const rows = await scan27({ chain, root:session.secrets, domain, chainId:net.chainId, seat, ...range,
+                current:valid, onPage:h => { if (valid()) update("Проверен блок " + h); } });
+            if (valid()) setScan(rows);
+        } catch { throw Error("Поиск не завершён. Блоки или доказательства недоступны либо не прошли проверку."); }
+    });
+    const warn = html`<${Notice} kind="warn">Опытный режим · только тестовые LGN. Видны отправитель,
+        разовый адрес, сумма, время и последующие расходы. Запросы к серверу могут связать адреса.
+        Сверьте полный адрес с получателем по независимому каналу. Не используйте его повторно.<//>`;
+    if (spend || pay) return html`<div class="screen">${warn}
+        ${pay && html`<p>Проверено владение ключами разового адреса. Личность собеседника нужно сверить отдельно.</p>
+            <code class="rid-full">${pay}</code>`}
+        <${Send} single=${spend} initialRecipient=${pay} />
+    </div>`;
+    return html`<div class="screen">
+        <${Card} title="Разовый адрес">${warn}
+            ${error && html`<${Notice} kind="error">${error}<//>`}
+            <p>Получатель создаёт адрес. Для зашифрованного обмена отправитель сначала создаёт запрос ниже.
+            Сверьте код запроса отдельно. Передавайте длинные сообщения целиком.</p>
+            <p>Используйте одно устройство для выдачи номеров. Храните последний выданный номер отдельно,
+            включая неоплаченные запросы. После восстановления введите его до создания следующего адреса.</p>
+            ${input("Последний выданный номер (0 только для нового кошелька)", cursor, setCursor, busy)}
+            ${message("Запрос отправителя (по желанию)", question, setQuestion, busy)}
+            <${Button} disabled=${busy || !cursor} onClick=${issue}>Выдать новый адрес<//>
+            ${ticket && html`<p>Разовый адрес № ${ticket.index}</p>
+                ${ticket.code && html`<p>Код запроса <code class="rid-full">${ticket.code}</code></p>`}
+                <code class="rid-full" data-once="address">${ticket.address}</code>
+                ${response ? message("Зашифрованный ответ",response,null,false) :
+                    html`<${CopyPill} text=${ticket.address} label="Скопировать адрес" />`}
+                <p>При открытии счёта сервер увидит запрос баланса этого адреса.</p>
+                <${Button} disabled=${busy} kind="secondary" onClick=${()=>setSpend(ticket)}>Открыть счёт и отправить LGN<//>`}
+        <//>
+        <${Card} title="Отправителю">
+            <p>Запрос хранится в этой вкладке до 15 минут. Не закрывайте экран до получения ответа.</p>
+            <${Button} disabled=${busy} onClick=${request}>${offer ? "Заменить запрос" : "Создать запрос"}<//>
+            ${offer && html`${message("Мой запрос", offer, null, false)}
+                <p>Код запроса <code class="rid-full">${inviteCode27(offer,domain)}</code></p>
+                ${message("Ответ получателя", sealed, setSealed, busy)}
+                <${Button} disabled=${busy || !sealed} onClick=${receive}>Проверить ответ<//>`}
+        <//>
+        <${Card} title="Восстановление по номеру">
+            ${input("Номер адреса", index, setIndex, busy)}
+            <${Button} kind="secondary" disabled=${busy || !index} onClick=${restore}>Показать прежний адрес<//>
+        <//>
+        <${Card} title="Найти входящие платежи">
+            <p>Сопоставление на устройстве. Сервер увидит номера блоков и запросы доказательств совпавших переводов.
+            Проверка входящих не гарантирует полноту истории или текущий остаток.</p>
+            ${input("Первый номер", first, setFirst, busy)}
+            ${input("Последний номер", last, setLast, busy)}
+            ${input("От блока", from, setFrom, busy)}
+            ${input("До блока", to, setTo, busy)}
+            <${Button} disabled=${busy} onClick=${search}>Проверить входящие<//>
+            <p role="status">${progress}</p>
+            ${scan && html`<p>Блоки ${scan.from}–${scan.to}, номера ${scan.first}–${scan.last}.
+                Подтверждено входящих переводов · ${scan.rows.length}</p>
+                ${scan.rows.map(r=>html`<p key=${r.txid}>№ ${r.index} · блок ${r.height} · ${formatLgn(r.amount)}
+                    <code class="rid-full">${r.txid}</code></p>`)}`}
+        <//>
+    </div>`;
+}

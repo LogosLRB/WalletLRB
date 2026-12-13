@@ -1,0 +1,168 @@
+// Testnet D: receiver-issued single-use accounts. No on-chain announcement,
+// no new transaction type. This provides address separation, not a shielded ledger.
+import { hkdf } from "@noble/hashes/hkdf";
+import { sha256, sha512 } from "@noble/hashes/sha2";
+import { bytesToHex, hexToBytes, concatBytes } from "@noble/hashes/utils";
+import * as ed from "./crypto/ed25519.js";
+import * as sig from "./crypto/ml_dsa.js";
+import * as x from "./crypto/x25519.js";
+import * as kem from "./crypto/ml_kem.js";
+import * as aead from "./crypto/aes_gcm.js";
+import { PQ_SK_BYTES } from "./crypto/constants.js";
+import { committedPaymentRid } from "./tx.js";
+import { verifyFinality } from "./round_finality.js";
+const text=s=>new TextEncoder().encode(s);
+const requireOK=ok=>{if(!ok)throw new Error("Проверьте сеть, адрес, номер или целостность запроса.")};
+const n32=n=>{requireOK(Number.isSafeInteger(n)&&n>=1&&n<=0x7fffffff);const b=new Uint8Array(4);new DataView(b.buffer).setUint32(0,n);return b};
+const salt=d=>{requireOK(typeof d==="string"&&/^[a-f0-9]{64}$/.test(d));return hexToBytes(d)};
+const label=s=>text("LOGOS/TESTNET/D/ONCE/27/v1/"+s+"\0");
+const size=(v,n)=>v instanceof Uint8Array&&v.length===n;
+export function dispose27(keys){
+    for(const k of ["ed25519Seed","mlDsaSk","dh","dk"])keys?.[k]?.fill(0);
+}
+export function account27(root,domain,index) {
+    requireOK(size(root?.ed25519Seed,32)&&size(root?.mlDsaSk,PQ_SK_BYTES));
+    const s=salt(domain),id=n32(index);
+    const seed=hkdf(sha512,root.ed25519Seed,s,concatBytes(label("ed25519"),id),32);
+    const other=hkdf(sha512,root.mlDsaSk,s,concatBytes(label("ml-dsa-65"),id),32);
+    let pq;
+    try{
+        const pub=ed.publicKeyFromSeed(seed);
+        pq=sig.keygen(other);
+        return {ed25519Seed:seed,ed25519Pub:pub,mlDsaPk:pq.publicKey,mlDsaSk:pq.secretKey,
+            address:committedPaymentRid(pub,pq.publicKey)};
+    }catch(e){seed.fill(0);pq?.secretKey.fill(0);throw e}
+    finally{other.fill(0)}
+}
+export function address27(root,d,i){
+    const c=account27(root,d,i);
+    try{return c.address}finally{dispose27(c)}
+}
+// Only a counter keyed by wallet+network is persisted. IDB serializes writers in different tabs.
+// A new browser must recover the former high-water mark or select a fresh range.
+export async function reserve27(root,domain,after=0) {
+    requireOK(Number.isSafeInteger(after)&&after>=0&&after<0x7fffffff);
+    const id=bytesToHex(sha256(concatBytes(label("local-counter"),salt(domain),root.ed25519Pub,root.mlDsaPk)));
+    return new Promise((ok,fail)=>{
+      const req=indexedDB.open("logos-testnet-once27",1);
+      req.onupgradeneeded=()=>req.result.createObjectStore("counters");
+      req.onerror=()=>fail(req.error);req.onblocked=()=>fail(Error("Хранилище занято."));
+      req.onsuccess=()=>{
+        const db=req.result;
+        try{
+          const tx=db.transaction("counters","readwrite",{durability:"strict"});
+          const store=tx.objectStore("counters"),old=store.get(id);
+          let index;
+          tx.oncomplete=()=>{db.close();ok(index)};
+          tx.onabort=()=>{db.close();fail(Error("Номер не сохранён. Адрес не создан."))};
+          old.onsuccess=()=>{
+            const n=old.result??0;
+            if(!Number.isSafeInteger(n)||n<0||n>=0x7fffffff){tx.abort();return}
+            index=Math.max(n,after)+1;
+            store.put(index,id);
+          };
+        }catch(e){db.close();fail(e)}
+      };
+    });
+}
+const encode=b=>btoa(String.fromCharCode(...b));
+function decode(input,prefix,n){
+    requireOK(typeof input==="string"&&input.length===prefix.length+4*Math.ceil(n/3)&&input.startsWith(prefix));
+    const b=Uint8Array.from(atob(input.slice(prefix.length)),x=>x.charCodeAt(0));
+    requireOK(size(b,n)&&prefix+encode(b)===input);return b
+}
+const reqPrefix="lrb27q1.",resPrefix="lrb27r1.";
+const reqSize=32+32+1184,headSize=32+1088+12,plainSize=32+1952+64+3309;
+export function invite27(domain){
+    const net=salt(domain),a=x.keygen(),b=kem.keygen();
+    const publicBytes=concatBytes(net,a.publicKey,b.publicKey);
+    return {request:reqPrefix+encode(publicBytes),dh:a.secretKey,dk:b.secretKey,closed:false};
+}
+function requestBytes(req,domain){
+    const raw=decode(req,reqPrefix,reqSize);
+    requireOK(bytesToHex(raw.subarray(0,32))===domain);return raw
+}
+export function inviteCode27(req,d){
+    return bytesToHex(sha256(requestBytes(req,d))).slice(0,32);
+}
+// Experimental authenticated-encryption envelope. Verify the invitation and address via an
+// independent channel. The two signatures establish control of the one-time address only.
+async function messageKey(dh,ss,ad){
+    const combined=concatBytes(ss,dh);
+    let k;
+    try{
+        k=hkdf(sha512,combined,sha256(ad),label("request-key/X25519+ML-KEM-768/AES-256-GCM"),32);
+        return await aead.importKey(k)
+    }finally{combined.fill(0);k?.fill(0)}
+}
+const proof=(ad,pk)=>concatBytes(label("control"),sha512(concatBytes(ad,pk)));
+export async function seal27(root,d,i,req){
+    const raw=requestBytes(req,d),pair=x.keygen();
+    let dh,ss,addr;
+    try {
+        dh=x.sharedSecret(pair.secretKey,raw.slice(32,64));
+        const result=kem.encapsulate(raw.slice(64));ss=result.sharedSecret;
+        const nonce=aead.generateNonce();
+        const header=concatBytes(pair.publicKey,result.cipherText,nonce);
+        const ad=concatBytes(label("response"),raw,header);
+        const key=await messageKey(dh,ss,ad);
+        addr=account27(root,d,i);
+        const pk=concatBytes(addr.ed25519Pub,addr.mlDsaPk);
+        const m=proof(ad,pk);
+        const body=concatBytes(pk,ed.sign(m,addr.ed25519Seed),sig.sign(m,addr.mlDsaSk));
+        const encrypted=await aead.seal(key,nonce,body,ad);
+        requireOK(size(encrypted,plainSize+16));
+        return resPrefix+encode(concatBytes(header,encrypted))
+    }finally{pair.secretKey.fill(0);dh?.fill(0);ss?.fill(0);dispose27(addr)}
+}
+export async function open27(d,inv,answer){
+    requireOK(inv&&!inv.closed&&!inv.busy);
+    const req=requestBytes(inv.request,d),body=decode(answer,resPrefix,headSize+plainSize+16);
+    inv.busy=true;
+    const ad=concatBytes(label("response"),req,body.slice(0,headSize));
+    let dh,ss,pk;
+    try{
+        dh=x.sharedSecret(inv.dh,body.slice(0,32));
+        ss=kem.decapsulate(body.slice(32,1120),inv.dk);
+        pk=await aead.open(await messageKey(dh,ss,ad),body.slice(1120,1132),body.slice(headSize),ad);
+        requireOK(!inv.closed&&size(pk,plainSize));
+        const a=pk.slice(0,32),b=pk.slice(32,1984),m=proof(ad,pk.slice(0,1984));
+        requireOK(ed.verify(pk.slice(1984,2048),m,a)&&sig.verify(pk.slice(2048),m,b));
+        inv.closed=true;dispose27(inv);
+        return committedPaymentRid(a,b);
+    }finally{inv.busy=false;dh?.fill(0);ss?.fill(0);pk?.fill(0)}
+}
+// Match public blocks locally. A missing page, invalid receipt or inconclusive RPC
+// does not prove a zero balance. Only matching IDs are requested for certification.
+export async function scan27({chain,root,domain,chainId,first,last,from,to,seat,current=()=>true,onPage=()=>{}}){
+    n32(first);n32(last);salt(domain);
+    requireOK(last>=first&&last-first<64&&Number.isSafeInteger(from)&&Number.isSafeInteger(to)&&from>0&&to>=from&&to-from<500);
+    const expected=new Map(),seen=new Set(),rows=[];
+    for(let i=first;i<=last;i++){
+        requireOK(current());
+        expected.set(address27(root,domain,i),i);
+        if((i-first)%4===3)await new Promise(r=>setTimeout(r,0));
+    }
+    let h=from;
+    while(h<=to){
+        requireOK(current());
+        const limit=Math.min(to-h+1,50);
+        const {blocks}=await chain.publicBlocks(h,limit);
+        requireOK(current()&&Array.isArray(blocks)&&blocks.length>0&&blocks.length<=limit);
+        for(const b of blocks){
+            requireOK(current()&&b.height===h&&Array.isArray(b.txs));
+            for(const tx of b.txs){
+                const index=expected.get(tx.to);
+                if(index===undefined)continue;
+                requireOK(/^[a-f0-9]{64}$/.test(tx.id)&&!seen.has(tx.id));
+                const r=await chain.finality(tx.id);
+                const q=verifyFinality(r,{chain:chainId,domain,txid:tx.id,height:h,seat});
+                requireOK(current()&&q.verified&&q.to===tx.to&&q.from===tx.from&&q.amount===tx.amount&&q.block===b.block_hash);
+                seen.add(tx.id);rows.push({index,height:h,amount:q.amount,txid:q.txid});
+            }
+            h++;
+        }
+        onPage(h-1);
+    }
+    return {first,last,from,to,rows};
+}

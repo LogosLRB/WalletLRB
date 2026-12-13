@@ -39,6 +39,7 @@ import { setTheme } from "./theme.js";
 // Lazily-imported screens kept here so the bundle stays single-file
 // (vite + inlineDynamicImports collapses these). Importing eagerly is
 // fine — total LOC is small and tree-shake skips unused exports anyway.
+import { StealthD } from "./screens/StealthD.js";
 import { TestnetAccount } from "./screens/TestnetAccount.js";
 import { Dashboard } from "./screens/Dashboard.js";
 import { Inbox } from "./screens/Inbox.js";
@@ -212,7 +213,9 @@ export function App() {
     // Authenticated shell: header omitted on per-screen basis,
     // BottomNav on the main routes.
     let body;
-    if (testnet21 && route !== "/send") {
+    if (testnet21 && import.meta.env?.VITE_LOGOS_STEALTH27 === "1" && route === "/stealth") {
+        body = html`<${StealthD} />`;
+    } else if (testnet21 && route !== "/send") {
         body = html`<${TestnetAccount} receive=${route === "/receive"} />`;
     } else switch (route) {
         case "/dashboard":

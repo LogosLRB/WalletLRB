@@ -1,3 +1,4 @@
+import { setRoute } from "../router.js";
 import { useEffect, useState } from "preact/hooks";
 import { html } from "../htm.js";
 import { getAppState, setAppState, useAppState } from "../state.js";
@@ -54,6 +55,9 @@ export function TestnetAccount({ receive }) {
                 <${CopyPill} text=${data.rid} label="Скопировать адрес" />
                 ${receive && html`<p>Для получения тестовых LGN передайте координатору тестирования только этот публичный адрес.</p>`}
                 <details><summary>Идентификатор сети</summary><code class="rid-full">${data.head.chain_id}</code></details>
+            `}
+            ${import.meta.env?.VITE_LOGOS_STEALTH27 === "1" && html`
+                <${Button} kind="secondary" onClick=${() => setRoute("/stealth")}>Разовый адрес · опытный режим<//>
             `}
             <${Button} kind="secondary" onClick=${() => refresh(v => v + 1)}>Обновить<//>
         <//>

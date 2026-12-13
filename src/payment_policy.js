@@ -4,7 +4,7 @@ import { hexToBytes } from "@noble/hashes/utils";
 import { canonicalForSigning } from "./canonical.js";
 import { verify as verifyEd } from "./crypto/ed25519.js";
 import { verify as verifyPq } from "./crypto/ml_dsa.js";
-import { asJsonU64 } from "./uint.js";
+import { asJsonU64, asU64 } from "./uint.js";
 
 // The release supplies the chain and the domain separately from RPC responses.
 // A different operation set or quorum calls for a new qualified profile.
@@ -57,6 +57,9 @@ export function signPinnedPayment(head, pin, keys, fields, confirmedDomain) {
         throw new Error(policy.error ?? "Счёт или сеть изменились. Подтвердите перевод заново.");
     if (import.meta.env?.VITE_LOGOS_TESTNET21 === "1" && !isCommittedPaymentRid(fields.to))
         throw new Error("В этой сети получателю нужен адрес lrbpq2.");
+    if (import.meta.env?.VITE_LOGOS_TESTNET21 === "1" &&
+        ![0n, 783n].includes(asU64(fields.fee ?? 0)))
+        throw new Error("Для этой тестовой сети доступна только стандартная комиссия.");
     const body = signCommittedPayment({
         from: fields.from, to: fields.to, amount: fields.amount, nonce: fields.nonce,
         fee: fields.fee, networkDomain: pin, ed25519Seed: keys.ed25519Seed,

@@ -22,6 +22,7 @@ import { useEffect, useRef, useState } from "preact/hooks";
 import { html } from "../htm.js";
 import { getAppState, setAppState, useAppState } from "../state.js";
 import { ridFromSession } from "../app.js";
+import { account27, dispose27 } from "../../stealth27.js";
 import * as walletStore from "../../wallet_store.js";
 import { sendStealthValue, RecipientNotRegisteredError } from "../../stealth_send.js";
 import { checkReleaseReceipt } from "../../round_finality.js";
@@ -44,15 +45,18 @@ import { checkedRecipient, paymentAddress } from "../../payment_recipient.js";
 
 const EXPLORER_BASE = "https://logosblockchain.com/explorer/";
 
-export function Send() {
+export function Send({ single = null, initialRecipient = "" } = {}) {
+    const once = !!(single || initialRecipient);
+    const mounted = useRef(true);
+    useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
     const testnet21 = import.meta.env?.VITE_LOGOS_TESTNET21 === "1";
     const app = useAppState();
-    const [recipient, setRecipient] = useState("");
+    const [recipient, setRecipient] = useState(initialRecipient);
     const [contactAddress, setContactAddress] = useState("");
     const [contactLabel, setContactLabel] = useState("");
     const active = useRef(false);
     const owner = app.session ? ridFromSession(app.session) : "";
-    const contacts = (app.walletState?.paymentContacts ?? []).filter((c) => c.owner === owner);
+    const contacts = once ? [] : (app.walletState?.paymentContacts ?? []).filter((c) => c.owner === owner);
     const contact = contacts.find((c) => c.address === contactAddress);
     const [amountLgn, setAmountLgn] = useState("");
     const [feeTier, setFeeTier] = useState(DEFAULT_FEE_TIER);
@@ -115,7 +119,8 @@ export function Send() {
     const [hybridBalance, setHybridBalance] = useState(null);
     const enabled = app.head?.hybrid_payment_addresses === true;
     const keys = app.session?.secrets;
-    const account = protectedAccount(app.head, app.chain?.paymentNetworkDomain, keys);
+    const primary = protectedAccount(app.head, app.chain?.paymentNetworkDomain, keys);
+    const account = single && primary.address ? { ...primary, address: single.address } : primary;
     const committedEnabled = Boolean(account.address);
     const addressMode = selectedAddressMode ?? "committed";
     const committed = addressMode === "committed" && committedEnabled;
@@ -154,7 +159,7 @@ export function Send() {
     }
 
     function clearForm() {
-        setRecipient("");
+        setRecipient(initialRecipient);
         setContactAddress("");
         setAmountLgn("");
         setFeeTier(DEFAULT_FEE_TIER);
@@ -164,6 +169,8 @@ export function Send() {
     }
 
     async function submitTx() {
+        if (once && (!testnet21 || import.meta.env?.VITE_LOGOS_STEALTH27 !== "1" ||
+            (initialRecipient && (recipient !== initialRecipient || ticket)))) return;
         setErr(null);
         setTicket(null);
         if (!app.chain || !app.session) {
@@ -209,6 +216,7 @@ export function Send() {
             return;
         }
 
+        let temporary;
         active.current = true;
         setBusy(true);
         try {
@@ -236,12 +244,12 @@ export function Send() {
                 setErr("Кошелёк или подключение изменились. Подтвердите перевод заново.");
                 return;
             }
-            const senderSecrets = {
-                ed25519Seed: app.session.secrets.ed25519Seed,
-                ed25519Pub: app.session.secrets.ed25519Pub,
-                mlDsaPk: app.session.secrets.mlDsaPk,
-                mlDsaSk: app.session.secrets.mlDsaSk,
-            };
+            if (!mounted.current) return;
+            if (single) {
+                temporary = account27(current.session.secrets, account.domain, single.index);
+                if (temporary.address !== fromRid) throw new Error("Сверьте номер разового адреса.");
+            }
+            const senderSecrets = temporary ?? app.session.secrets;
             let txid;
             if (stealth) {
                 // Stealth path stays on /submit_tx_full (sendStealthValue
@@ -258,7 +266,7 @@ export function Send() {
                     chain: app.chain,
                     senderSecrets,
                     confirmedDomain: account.domain,
-                    stillCurrent: () => getAppState().session === app.session && getAppState().chain === app.chain,
+                    stillCurrent: () => mounted.current && getAppState().session === app.session && getAppState().chain === app.chain,
                     from: fromRid,
                     to: recipientTrim,
                     amount,
@@ -267,30 +275,32 @@ export function Send() {
             }
             if (getAppState().session !== app.session || getAppState().chain !== app.chain) return;
             setTicket({ id: txid, chain: app.chain, owner, domain: !stealth && committed ? account.domain : null });
-            await walletStore.appendList(
-                "activity",
-                {
-                    kind: stealth ? "send_stealth" : "send",
-                    txid,
-                    amount: Number(amount),
-                    fee: Number(feeMicro),
-                    to: recipientTrim,
-                    stealth,
-                    tier: feeTier,
-                    ts: Math.floor(Date.now() / 1000),
-                },
-                { dedupeBy: (x) => x.kind + ":" + x.txid },
-            );
-            const ws = await walletStore.getState();
-            setAppState({ walletState: ws });
+            if (!once) {
+                await walletStore.appendList(
+                    "activity",
+                    {
+                        kind: stealth ? "send_stealth" : "send",
+                        txid,
+                        amount: Number(amount),
+                        fee: Number(feeMicro),
+                        to: recipientTrim,
+                        stealth,
+                        tier: feeTier,
+                        ts: Math.floor(Date.now() / 1000),
+                    },
+                    { dedupeBy: (x) => x.kind + ":" + x.txid },
+                );
+                const ws = await walletStore.getState();
+                setAppState({ walletState: ws });
+            }
 
             setDeferredOffer(null);
             setFeeTier(DEFAULT_FEE_TIER);
-            setRecipient("");
+            setRecipient(initialRecipient);
             setContactAddress("");
             setAmountLgn("");
         } catch (e) {
-            const offer = deferredFeeFromRefusal(e?.body);
+            const offer = testnet21 ? null : deferredFeeFromRefusal(e?.body);
             if (offer !== null) {
                 setDeferredOffer({ rid: fromRid, fee: offer });
                 setErr("Узел занят. Можно подождать или выбрать комиссию отложенной очереди и подписать перевод заново.");
@@ -302,6 +312,7 @@ export function Send() {
                 setErr("Ошибка: " + (e?.message ?? String(e)));
             }
         } finally {
+            dispose27(temporary);
             active.current = false;
             setBusy(false);
         }
@@ -345,9 +356,10 @@ export function Send() {
         <${ScreenHeader} title="Отправить LGN" />
 
         <${Card}>
+            ${single && html`<p>Списание с разового адреса № ${single.index}</p><code class="rid-full">${fromRid}</code>`}
             <label class="field">
                 <span class="field-label">Счёт списания</span>
-                <select class="field-input" value=${addressMode} disabled=${busy} onChange=${e => {
+                <select class="field-input" value=${addressMode} disabled=${busy || once} onChange=${e => {
                     setAddressMode(e.target.value); setStealth(false); setDeferredOffer(null);
                     setFeeTier(DEFAULT_FEE_TIER); setErr(null);
                 }}>
@@ -380,7 +392,7 @@ export function Send() {
                 value=${recipient}
                 onInput=${setRecipient}
                 placeholder="Введите полный RID"
-                disabled=${busy}
+                disabled=${busy || !!initialRecipient}
                 autocapitalize="off"
                 dir="ltr"
                 error=${contact && checkedRecipient(recipient, contact).error}
@@ -388,7 +400,7 @@ export function Send() {
                 spellcheck=${false}
             />
 
-            ${!contact && paymentAddress(recipient) && html`<div>
+            ${!once && !contact && paymentAddress(recipient) && html`<div>
                 <${Field} label="Имя нового платёжного контакта" value=${contactLabel}
                     onInput=${setContactLabel} maxlength="80" disabled=${busy} />
                 <${Button} kind="secondary" disabled=${busy || !contactLabel.trim()}
@@ -407,7 +419,7 @@ export function Send() {
 
             <div class="fee-tier-picker">
                 <span class="field-label">Скорость (комиссия)</span>
-                ${FEE_TIERS.map((t) => html`<label class="fee-tier-opt${feeTier === t.id ? " is-active" : ""}">
+                ${FEE_TIERS.filter(t => !testnet21 || t.id === DEFAULT_FEE_TIER).map((t) => html`<label class="fee-tier-opt${feeTier === t.id ? " is-active" : ""}">
                     <input
                         type="radio"
                         name="feeTier"
@@ -425,7 +437,7 @@ export function Send() {
                 </label>`}
             </div>
 
-            <label class="toggle-row">
+            ${!testnet21 && html`<label class="toggle-row">
                 <input
                     type="checkbox"
                     disabled=${addressMode !== "legacy" || busy} checked=${stealth}
@@ -439,15 +451,15 @@ export function Send() {
                         Перед отправкой кошелёк передаёт RPC-серверу постоянный адрес получателя, чтобы получить его открытые ключи.
                     </small>
                 </span>
-            </label>
+            </label>`}
 
             ${err ? html`<${Notice} kind="error">${err}<//>` : null}
 
             <div class="btn-stack">
-                <${Button} kind="primary" busy=${busy} disabled=${!fromRid} onClick=${submitTx}>
+                <${Button} kind="primary" busy=${busy} disabled=${!fromRid || !!(ticket && initialRecipient)} onClick=${submitTx}>
                     Отправить
                 <//>
-                <${Button} kind="secondary" disabled=${busy} onClick=${clearForm}>
+                <${Button} kind="secondary" disabled=${busy || !!(ticket && initialRecipient)} onClick=${clearForm}>
                     Очистить
                 <//>
             </div>
