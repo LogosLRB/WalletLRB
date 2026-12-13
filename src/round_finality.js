@@ -1,6 +1,7 @@
 // Four-seat LOGOS Testnet21 only. Neither endpoint responses nor a
 // certificate may choose the release pin. No key material or node access is
 // needed to verify a downloaded receipt. This does not replay account state.
+import { registrationMessage, campaign, micro } from "./grant_message.js";
 import { blake3 } from "@noble/hashes/blake3";
 import { bytesToHex, hexToBytes } from "@noble/hashes/utils";
 import { ed25519 } from "@noble/curves/ed25519";
@@ -83,13 +84,13 @@ function seatPolicy(raw, trusted, height, domain, members, committee, feed) {
     return pin;
 }
 
-function verify(record, expected) {
+function verify(record, expected, registration = false) {
     const { txid, domain, chain, height } = expected;
-    check(id(txid) && id(domain) && typeof chain === "string" &&
+    check((registration ? isCommittedPaymentRid(expected.rid) : id(txid)) && id(domain) && typeof chain === "string" &&
         /^logos-lrb21-test-[0-9a-f]{32}$/.test(chain) && natural(height) && height > 0);
-    check(record.txid === txid && record.height === height);
+    check((registration ? record.txid === undefined : record.txid === txid) && record.height === height);
     const { format, genesis, value, votes } = record.proof;
-    check(format === "round21-v1" && Array.isArray(votes) && votes.length >= 3 && votes.length <= 4);
+    check(format === (registration ? "registration33-v1" : "round21-v1") && Array.isArray(votes) && votes.length >= 3 && votes.length <= 4);
     const profile = wire(genesis, 192 * 1024);
     check(bytesToHex(hash(genesis)) === domain && Array.isArray(profile) && profile.length === 10);
     const [tag, rule, allocation, members, feed, payer, online, count, batch, target] = profile;
@@ -110,21 +111,33 @@ function verify(record, expected) {
     const b = proposal.block;
     check(b.height === height && id(b.block_hash) && typeof b.prev_hash === "string" &&
         (height === 1 || id(b.prev_hash)) && proposal.treasury == null &&
-        Array.isArray(b.txs) && b.txs.length > 0 && b.txs.length <= batch &&
-        natural(b.timestamp_ms) && record.timestamp_ms === b.timestamp_ms);
-    const matches = b.txs.filter(t => t.id === txid);
-    check(matches.length === 1);
-    const tx = matches[0];
-    check(tx.network_domain === domain && tx.from === record.from && tx.to === record.to &&
-        tx.amount === record.amount && tx.nonce === record.nonce && tx.from !== tx.to &&
-        isCommittedPaymentRid(tx.to) && tx.bundle_verified === false &&
-        natural(tx.amount) && tx.amount > 0 && natural(tx.nonce) && tx.nonce > 0 &&
-        (tx.fee === 0 || tx.fee === 783) && tx.stealth_meta == null && tx.payload == null);
-    const ed = bytes(tx.public_key, 32);
-    const pq = hex(tx.pq_public_key, PQ_PK_BYTES);
-    const body = { ...tx, pq_public_key: pq };
-    check(committedPaymentRid(ed, pq) === tx.from && computeTxId(body) === txid);
-    dual(canonicalForSigning(body), ed, pq, bytes(tx.signature, 64), hex(tx.pq_signature, PQ_SIG_BYTES));
+        Array.isArray(b.txs) && (registration ? b.txs.length === 0 : b.txs.length > 0) && b.txs.length <= batch &&
+        natural(b.timestamp_ms) && (registration || record.timestamp_ms === b.timestamp_ms));
+    let tx;
+    if (registration) {
+        const g = proposal.registration;
+        check(g && Object.keys(g).sort().join() === "campaign,domain,ed,ml,pq,rid,sig" &&
+            g.domain === domain && g.campaign === campaign && g.rid === expected.rid && !plan);
+        const ed = hex(g.ed, 32);
+        const ml = hex(g.ml, PQ_PK_BYTES);
+        check(committedPaymentRid(ed, ml) === g.rid);
+        dual(registrationMessage(domain, g.rid), ed, ml, hex(g.sig, 64), hex(g.pq, PQ_SIG_BYTES));
+    } else {
+        check(proposal.registration === undefined);
+        const matches = b.txs.filter(t => t.id === txid);
+        check(matches.length === 1);
+        tx = matches[0];
+        check(tx.network_domain === domain && tx.from === record.from && tx.to === record.to &&
+            tx.amount === record.amount && tx.nonce === record.nonce && tx.from !== tx.to &&
+            isCommittedPaymentRid(tx.to) && tx.bundle_verified === false &&
+            natural(tx.amount) && tx.amount > 0 && natural(tx.nonce) && tx.nonce > 0 &&
+            (tx.fee === 0 || tx.fee === 783) && tx.stealth_meta == null && tx.payload == null);
+        const ed = bytes(tx.public_key, 32);
+        const pq = hex(tx.pq_public_key, PQ_PK_BYTES);
+        const body = { ...tx, pq_public_key: pq };
+        check(committedPaymentRid(ed, pq) === tx.from && computeTxId(body) === txid);
+        dual(canonicalForSigning(body), ed, pq, bytes(tx.signature, 64), hex(tx.pq_signature, PQ_SIG_BYTES));
+    }
     const epoch = Math.floor(height / 233);
     const contextBody = [plan ? "LOGOS/TESTNET25/ROUNDS/v1" : "LOGOS/LAB12/ROUND",
         Array.from(hexToBytes(domain)), members, feed, epoch, height, b.prev_hash];
@@ -142,6 +155,8 @@ function verify(record, expected) {
         const message = utf8.encode(encode([context, round, "Precommit", digest, v.voter]));
         dual(message, classical, pq, bytes(v.sig.ed, 64), bytes(v.sig.ml, PQ_SIG_BYTES));
     }
+    if (registration) return { verified: true, height, rid: expected.rid, micro,
+        round, block: b.block_hash, voters: [...seen] };
     return { verified: true, height, txid, round, block: b.block_hash, voters: [...seen],
         from: tx.from, to: tx.to, amount: tx.amount, nonce: tx.nonce };
 }
@@ -164,4 +179,18 @@ export function checkReleaseReceipt(record, txid, height, domain) {
 
 export function checkLedgerReceipt(record, txid, height) {
     return checkReleaseReceipt(record, txid, height, import.meta.env?.VITE_BOUND_PAYMENT_DOMAIN);
+}
+
+export function verifyRegistration33(record, expected) {
+    try { return verify(record, expected, true); }
+    catch { return { verified: false }; }
+}
+
+export function checkRegistrationReceipt(record, height) {
+    try {
+        check(import.meta.env?.VITE_LOGOS_TESTNET21 === "1");
+        const rid = wire(record.proof.value, 512 * 1024).registration.rid;
+        return verifyRegistration33(record, { rid, height, domain: import.meta.env.VITE_BOUND_PAYMENT_DOMAIN,
+            chain: import.meta.env.VITE_BOUND_PAYMENT_CHAIN_ID });
+    } catch { return { verified: false }; }
 }

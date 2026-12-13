@@ -52,7 +52,7 @@ export function Onboarding() {
     async function saveWallet(password) {
         setError(null);
         try {
-            await keystore.create({ password, mnemonic });
+            await keystore.create({ password, mnemonic, register33: step === "create-3" });
             setMnemonic(null);
             setRoute("/unlock");
         } catch (e) {
@@ -147,6 +147,7 @@ export function Onboarding() {
     // Create — set password ───────────────────────────────────
     if (step === "create-3") {
         return html`<${SetPassword}
+            registration=${import.meta.env?.VITE_LOGOS_TESTNET21 === "1"}
             buttonLabel="Создать кошелёк"
             error=${error}
             onSubmit=${saveWallet}
@@ -297,6 +298,9 @@ function SetPassword(props) {
 
     return html`<div class="auth-shell"><div class="screen-narrow">
         <${Card} title="Установите пароль">
+            ${props.registration && html`<p>После входа кошелёк автоматически подпишет заявку на 100 тестовых LGN.
+            Первые 500 новых адресов получают по одной выдаче. Адрес и открытые ключи регистрации будут публичными.
+            Тестовые LGN не имеют денежной стоимости.</p>`}
             <p class="muted">Пароль защищает кошелёк в этом профиле браузера. Выберите уникальный пароль.
             Если вы его забудете, для восстановления понадобится seed-фраза.</p>
             <${PasswordField}

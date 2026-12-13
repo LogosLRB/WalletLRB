@@ -127,6 +127,15 @@ export class ChainClient {
     /**
      * GET /head — { height, finalized, rscore, sigma }.
      */
+    async register33(claim) {
+        return this.#postJson("/testnet/register33", claim);
+    }
+
+    async registrationProof33(height) {
+        if (!Number.isSafeInteger(height) || height < 1) throw new RangeError("height");
+        return this.#getJson("/registration-proof/" + height);
+    }
+
     async head() {
         const h = await this.#getJson("/head");
         if (!Number.isSafeInteger(h?.height) || !Number.isSafeInteger(h.finalized) ||

@@ -137,7 +137,7 @@ export async function destroy() {
  *   user and have them confirm before declaring onboarding complete.
  *   For restore flows it just echoes the input.
  */
-export async function create({ password, mnemonic, strengthBits } = {}) {
+export async function create({ password, mnemonic, strengthBits, register33 = false } = {}) {
     if (typeof password !== "string" || password.length === 0) {
         throw new TypeError("create: password must be a non-empty string");
     }
@@ -172,6 +172,8 @@ export async function create({ password, mnemonic, strengthBits } = {}) {
 
             const record = {
                 id: "main",
+                ...(register33 === true && import.meta.env?.VITE_LOGOS_TESTNET21 === "1"
+                    ? { registration33: import.meta.env.VITE_BOUND_PAYMENT_DOMAIN } : {}),
                 format_version: KEYSTORE_FORMAT_VERSION,
                 kdf_version: 3,
                 kdf_salt: bytesToHex(salt),
@@ -263,7 +265,10 @@ export async function unlock(password) {
             // entropy and drops mnemonic on lock).
             secrets.entropy = entropy;
             secrets.mnemonic = mnemonic;
-            return new Session(secrets);
+            const session = new Session(secrets);
+            session.autoGrant33 = import.meta.env?.VITE_LOGOS_TESTNET21 === "1" &&
+                !!record.registration33 && record.registration33 === import.meta.env.VITE_BOUND_PAYMENT_DOMAIN;
+            return session;
         } finally {
             kdfKey.fill(0);
         }

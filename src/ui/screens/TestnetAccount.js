@@ -3,6 +3,7 @@ import { useEffect, useState } from "preact/hooks";
 import { html } from "../htm.js";
 import { getAppState, setAppState, useAppState } from "../state.js";
 import { Card, Button, Notice, CopyPill, formatLgn, shortRid } from "../components.js";
+import { registerNewAccount } from "../../registration33.js";
 import { protectedAccount } from "../../payment_policy.js";
 
 // A history entry is an index record. Only a separate node receipt asserts finality.
@@ -13,6 +14,10 @@ export function TestnetAccount({ receive }) {
     const [error, fail] = useState(null);
     useEffect(() => {
         let cancelled = false;
+        let timer;
+        const retry = ms => { timer = setTimeout(() => {
+            if (current()) refresh(n => n + 1);
+        }, ms); };
         const current = () => !cancelled && session === getAppState().session &&
             chain === getAppState().chain;
         show(null);
@@ -28,6 +33,8 @@ export function TestnetAccount({ receive }) {
             const policy = protectedAccount(head, chain.paymentNetworkDomain, session.secrets);
             if (!policy.address) throw new Error(policy.error);
             const rid = policy.address;
+            const grant = await registerNewAccount(chain, session, head, policy);
+            if (!current()) return;
             const balance = await chain.balance(rid);
             if (!current()) return;
             const rows = receive ? [] : await chain.history(rid, { limit: 20 }).catch(() => null);
@@ -36,11 +43,13 @@ export function TestnetAccount({ receive }) {
                 (row.from === rid || row.to === rid) && /^[a-f0-9]{64}$/.test(row.txid) &&
                 Number.isSafeInteger(row.amount) && row.amount > 0) ? rows : null;
             setAppState({ head, balance });
-            show({ rid, head, balance, history, session });
+            show({ rid, head, balance, history, session, grant });
+            if (grant?.wait) retry(head.distribution ? 6500 : 30000);
         })().catch(() => {
+            if (current() && session.autoGrant33 && !session.grant33) retry(30000);
             if (current()) fail("Невозможно подтвердить счёт и сеть. Проверьте подключение и повторите.");
         });
-        return () => { cancelled = true; };
+        return () => { cancelled = true; clearTimeout(timer); };
     }, [session, chain, seq, receive]);
     const data = snapshot?.session === session ? snapshot : null;
     return html`<div class="screen">
@@ -50,6 +59,7 @@ export function TestnetAccount({ receive }) {
             ${error ? html`<${Notice} kind="error">${error}<//>` : null}
             ${data && html`
                 <div class="balance-headline"><span class="balance-amount">${formatLgn(data.balance.balance)}</span></div>
+                ${data.grant && html`<p role="status">${data.grant.text}</p>`}
                 <p>Финализирован блок ${data.head.finalized}</p>
                 <code class="rid-full">${data.rid}</code>
                 <${CopyPill} text=${data.rid} label="Скопировать адрес" />

@@ -1,3 +1,4 @@
+import { activeRegistration } from "./registration33.js";
 import { PQ_PK_BYTES, PQ_SK_BYTES } from "./crypto/constants.js";
 import { committedPaymentRid, isCommittedPaymentRid, signCommittedPayment } from "./tx.js";
 import { hexToBytes } from "@noble/hashes/utils";
@@ -14,8 +15,9 @@ function matchesRelease(head, pin) {
     return typeof chain === "string" && /^logos-lrb21-test-[0-9a-f]{32}$/.test(chain)
         && head?.chain_id === chain && pin === import.meta.env.VITE_BOUND_PAYMENT_DOMAIN
         && head.testnet === true && head.synthetic_only === true && head.threshold === 3
-        && Array.isArray(head.operations) && head.operations.length === 1
-        && head.operations[0] === "hybrid_payment"
+        && ((Array.isArray(head.operations) && head.operations.length === 1
+            && head.operations[0] === "hybrid_payment" && head.distribution === undefined)
+            || activeRegistration(head))
         && Number.isSafeInteger(head.height) && head.height > 0
         && head.signed_blocks === head.height && head.finalized === head.height;
 }
