@@ -62,3 +62,20 @@ describe("keystore/store (raw IDB layer)", () => {
         }
     });
 });
+
+it("insertion from a second tab cannot replace an encrypted record", async () => {
+    await reset();
+    const a = await store.openDatabase();
+    const b = await store.openDatabase();
+    const original = { id: store.RECORD_KEY, ciphertext: "fixture-a" };
+    try {
+        await store.insertRecord(a, original);
+        await expect(store.insertRecord(b, { id: store.RECORD_KEY, ciphertext: "fixture-b" }))
+            .rejects.toMatchObject({ name: "ConstraintError" });
+        expect(await store.getRecord(b)).toEqual(original);
+    } finally {
+        a.close();
+        b.close();
+        await reset();
+    }
+});

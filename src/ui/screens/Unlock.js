@@ -105,7 +105,7 @@ export function Unlock() {
                     <${Button}
                         kind="ghost"
                         onClick=${() => setRoute("/onboarding")}
-                    >Восстановить другой кошелёк<//>
+                    >Как открыть другой кошелёк?<//>
                 </div>
             <//>
         </div>

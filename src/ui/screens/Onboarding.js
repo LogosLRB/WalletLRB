@@ -36,9 +36,57 @@ import {
 const PASSWORD_MIN = 8;
 
 export function Onboarding() {
-    const [step, setStep] = useState("welcome");
+    const [step, setStep] = useState("checking");
     const [mnemonic, setMnemonic] = useState(null);
     const [error, setError] = useState(null);
+
+    useEffect(() => {
+        let active = true;
+        keystore.exists().then(
+            (exists) => { if (active) setStep(exists ? "existing" : "welcome"); },
+            () => { if (active) setStep("unavailable"); },
+        );
+        return () => { active = false; };
+    }, []);
+
+    async function saveWallet(password) {
+        setError(null);
+        try {
+            await keystore.create({ password, mnemonic });
+            setMnemonic(null);
+            setRoute("/unlock");
+        } catch (e) {
+            if (e instanceof keystore.KeystoreAlreadyExistsError) {
+                setMnemonic(null);
+                setStep("conflict");
+                return;
+            }
+            setError("Не удалось сохранить кошелёк. Проверьте доступ к хранилищу браузера и повторите попытку.");
+        }
+    }
+
+    if (step === "checking" || step === "unavailable") {
+        return html`<div class="auth-shell"><div class="screen-narrow">
+            <${Card} title="Хранилище браузера">
+                ${step === "checking" ? "Проверяем наличие кошелька…" : html`
+                    <p>Не удалось открыть хранилище. Проверьте, разрешено ли этому сайту сохранять данные в браузере.</p>
+                    <${Button} onClick=${() => location.reload()}>Повторить проверку<//>
+                `}
+            <//>
+        </div></div>`;
+    }
+
+    if (step === "existing" || step === "conflict") {
+        return html`<div class="auth-shell"><div class="screen-narrow">
+            <${Card} title="В этом браузере уже есть кошелёк">
+                ${step === "conflict" ? html`<${Notice} kind="warn">Эта попытка не сохранила новый кошелёк. Прежняя запись осталась без изменений.<//>` : null}
+                <p>Откройте сохранённый кошелёк с его прежним паролем.</p>
+                <p>Чтобы создать или восстановить другой кошелёк, откройте этот сайт в отдельном постоянном профиле браузера.</p>
+                <p class="muted">Сохраните доступ к первому профилю. Очистка данных сайта удалит локальный кошелёк.</p>
+                <${Button} onClick=${() => setRoute("/unlock")}>Открыть сохранённый кошелёк<//>
+            <//>
+        </div></div>`;
+    }
 
     // Welcome ──────────────────────────────────────────────────
     if (step === "welcome") {
@@ -101,19 +149,7 @@ export function Onboarding() {
         return html`<${SetPassword}
             buttonLabel="Создать кошелёк"
             error=${error}
-            onSubmit=${async (password) => {
-                setError(null);
-                try {
-                    await keystore.create({ password, mnemonic });
-                    // Drop the in-memory mnemonic — keystore has the
-                    // entropy now and will surface mnemonic via
-                    // session.secrets.mnemonic on unlock.
-                    setMnemonic(null);
-                    setRoute("/unlock");
-                } catch (e) {
-                    setError(e?.message ?? String(e));
-                }
-            }}
+            onSubmit=${saveWallet}
             onBack=${() => setStep("create-2")}
         />`;
     }
@@ -135,16 +171,7 @@ export function Onboarding() {
         return html`<${SetPassword}
             buttonLabel="Восстановить кошелёк"
             error=${error}
-            onSubmit=${async (password) => {
-                setError(null);
-                try {
-                    await keystore.create({ password, mnemonic });
-                    setMnemonic(null);
-                    setRoute("/unlock");
-                } catch (e) {
-                    setError(e?.message ?? String(e));
-                }
-            }}
+            onSubmit=${saveWallet}
             onBack=${() => setStep("restore-1")}
         />`;
     }
@@ -250,6 +277,7 @@ function SetPassword(props) {
     }, [error]);
 
     async function submit() {
+        if (busy) return;
         if (pw.length < PASSWORD_MIN) {
             setLocalErr(`Пароль должен быть не короче ${PASSWORD_MIN} символов.`);
             return;
@@ -269,8 +297,8 @@ function SetPassword(props) {
 
     return html`<div class="auth-shell"><div class="screen-narrow">
         <${Card} title="Установите пароль">
-            <p class="muted">Шифрует кошелёк на этом устройстве. Seed-фраза —
-            единственный способ восстановления, если ты забыл пароль; сбросить нельзя.</p>
+            <p class="muted">Пароль защищает кошелёк в этом профиле браузера. Выберите уникальный пароль.
+            Если вы его забудете, для восстановления понадобится seed-фраза.</p>
             <${PasswordField}
                 label="Пароль"
                 value=${pw}
@@ -287,7 +315,7 @@ function SetPassword(props) {
             ${error ? html`<${Notice} kind="error">${error}<//>` : null}
             <div class="btn-stack">
                 <${Button} busy=${busy} onClick=${submit}>${buttonLabel}<//>
-                <${Button} kind="ghost" onClick=${onBack}>Назад<//>
+                <${Button} kind="ghost" disabled=${busy} onClick=${onBack}>Назад<//>
             </div>
         <//>
     </div></div>`;

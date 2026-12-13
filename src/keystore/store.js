@@ -40,6 +40,11 @@ export async function getRecord(db) {
         .then((r) => r ?? null);
 }
 
+/** Commit a new wallet if the single slot is still empty at transaction time. */
+export async function insertRecord(db, record) {
+    return tx(db, "readwrite", (store) => store.add(record));
+}
+
 /** Insert / overwrite the keystore record. */
 export async function putRecord(db, record) {
     return tx(db, "readwrite", (store) => store.put(record));

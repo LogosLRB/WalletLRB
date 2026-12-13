@@ -65,7 +65,7 @@ import {
     deleteRecord,
     getRecord,
     openDatabase,
-    putRecord,
+    insertRecord,
     recordExists,
 } from "./store.js";
 
@@ -179,7 +179,13 @@ export async function create({ password, mnemonic, strengthBits } = {}) {
                 ciphertext: bytesToHex(cipherText),
                 created_at_unix: Math.floor(Date.now() / 1000),
             };
-            await putRecord(db, record);
+            // The preliminary check avoids needless work. Only add() decides who wins.
+            try {
+                await insertRecord(db, record);
+            } catch (e) {
+                if (e?.name === "ConstraintError") throw new KeystoreAlreadyExistsError();
+                throw e;
+            }
         } finally {
             kdfKey.fill(0);
         }

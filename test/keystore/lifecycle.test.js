@@ -105,3 +105,17 @@ describe("keystore lifecycle", () => {
         await expect(keystore.unlock("")).rejects.toThrow();
     });
 });
+
+it("concurrent saves have one winner and one typed conflict", async () => {
+    const passwords = [crypto.randomUUID(), crypto.randomUUID()];
+    const results = await Promise.allSettled(passwords.map(password => keystore.create({ password })));
+    const winner = results.findIndex(r => r.status === "fulfilled");
+    expect(results.filter(r => r.status === "fulfilled")).toHaveLength(1);
+    expect(results[1 - winner].reason).toBeInstanceOf(KeystoreAlreadyExistsError);
+    const session = await keystore.unlock(passwords[winner]);
+    try {
+        expect(session.secrets.mnemonic === results[winner].value.mnemonic).toBe(true);
+    } finally {
+        session.lock();
+    }
+});
