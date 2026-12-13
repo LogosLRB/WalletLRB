@@ -1,5 +1,38 @@
 import { PQ_PK_BYTES, PQ_SK_BYTES } from "./crypto/constants.js";
-import { committedPaymentRid, signCommittedPayment } from "./tx.js";
+import { committedPaymentRid, isCommittedPaymentRid, signCommittedPayment } from "./tx.js";
+import { hexToBytes } from "@noble/hashes/utils";
+import { canonicalForSigning } from "./canonical.js";
+import { verify as verifyEd } from "./crypto/ed25519.js";
+import { verify as verifyPq } from "./crypto/ml_dsa.js";
+import { asJsonU64 } from "./uint.js";
+
+// The release supplies the chain and the domain separately from RPC responses.
+// A different operation set or quorum calls for a new qualified profile.
+function matchesRelease(head, pin) {
+    if (import.meta.env?.VITE_LOGOS_TESTNET21 !== "1") return true;
+    const chain = import.meta.env.VITE_BOUND_PAYMENT_CHAIN_ID;
+    return typeof chain === "string" && /^logos-lrb21-test-[0-9a-f]{32}$/.test(chain)
+        && head?.chain_id === chain && pin === import.meta.env.VITE_BOUND_PAYMENT_DOMAIN
+        && head.testnet === true && head.synthetic_only === true && head.threshold === 3
+        && Array.isArray(head.operations) && head.operations.length === 1
+        && head.operations[0] === "hybrid_payment"
+        && Number.isSafeInteger(head.height) && head.height > 0
+        && head.signed_blocks === head.height && head.finalized === head.height;
+}
+
+// Check what will be serialized, using only the public fields of the actual
+// envelope. This is a local consistency check, not a finality certificate.
+export function checkSignedPayment(body, fields, pin) {
+    const fail = () => { throw new Error("Проверка подписанного перевода не пройдена. Отправка отменена."); };
+    if (typeof pin !== "string" || !/^[0-9a-f]{64}$/.test(pin) || body.network_domain !== pin ||
+        body.from !== fields.from || body.to !== fields.to || body.memo !== null ||
+        body.nonce !== asJsonU64(fields.nonce) || body.amount !== asJsonU64(fields.amount) ||
+        body.fee !== asJsonU64(fields.fee ?? 0)) fail();
+    const [ed, pq, edSig, pqSig] = [body.ed_pk_hex, body.pq_pk_hex, body.sig_hex, body.pq_sig_hex].map(hexToBytes);
+    if (committedPaymentRid(ed, pq) !== fields.from) fail();
+    const message = canonicalForSigning({ ...body, pq_public_key: pq });
+    if (!verifyEd(edSig, message, ed) || !verifyPq(pqSig, message, pq)) fail();
+}
 
 const sized = (v, n) => v instanceof Uint8Array && v.length === n;
 
@@ -9,6 +42,8 @@ export function protectedAccount(head, pin, keys) {
         return { error: "Узел пока не подтвердил поддержку lrbpq2." };
     if (typeof pin !== "string" || !/^[0-9a-f]{64}$/.test(pin) || head.payment_network_domain !== pin)
         return { error: "Сеть не сверена. Для lrbpq2 нужен узел с закреплённым идентификатором сети." };
+    if (!matchesRelease(head, pin))
+        return { error: "Профиль тестовой сети не подтверждён. Отправка недоступна." };
     if (!sized(keys?.ed25519Pub, 32) || !sized(keys?.ed25519Seed, 32) ||
         !sized(keys?.mlDsaPk, PQ_PK_BYTES) || !sized(keys?.mlDsaSk, PQ_SK_BYTES))
         return { error: "Для lrbpq2 восстановите обе пары ключей этого кошелька." };
@@ -20,11 +55,15 @@ export function signPinnedPayment(head, pin, keys, fields, confirmedDomain) {
     const policy = protectedAccount(head, pin, keys);
     if (policy.error || pin !== confirmedDomain || fields.from !== policy.address)
         throw new Error(policy.error ?? "Счёт или сеть изменились. Подтвердите перевод заново.");
-    return signCommittedPayment({
+    if (import.meta.env?.VITE_LOGOS_TESTNET21 === "1" && !isCommittedPaymentRid(fields.to))
+        throw new Error("В этой сети получателю нужен адрес lrbpq2.");
+    const body = signCommittedPayment({
         from: fields.from, to: fields.to, amount: fields.amount, nonce: fields.nonce,
         fee: fields.fee, networkDomain: pin, ed25519Seed: keys.ed25519Seed,
         mlDsaPk: keys.mlDsaPk, mlDsaSk: keys.mlDsaSk,
     });
+    checkSignedPayment(body, fields, pin);
+    return body;
 }
 
 // Node-reported finality. This is not a client-side BFT certificate check.
@@ -33,7 +72,7 @@ export function paymentReceipt(txid, domain, receipt, head) {
     if (typeof txid !== "string" || !/^[0-9a-f]{64}$/.test(txid) ||
         typeof domain !== "string" || !/^[0-9a-f]{64}$/.test(domain) ||
         receipt?.txid !== txid || head?.payment_network_domain !== domain ||
-        head.committed_payment_addresses !== true) return unknown;
+        head.committed_payment_addresses !== true || !matchesRelease(head, domain)) return unknown;
     if (["expired", "rejected"].includes(receipt.status))
         return { state: receipt.status, terminal: true };
     if (["accepted", "pending"].includes(receipt.status))
