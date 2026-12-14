@@ -98,3 +98,67 @@ it("rejects incomplete or non-boundary policy",()=>{
         expect(verifyFinality(record,{...expected,seat}).verified).toBe(false);
     }
 });
+
+import { confirmedByHeight35 } from "../src/height_receipt35.js";
+
+function byHeight35() {
+    vi.stubEnv("VITE_LOGOS_TESTNET21","1");
+    vi.stubEnv("VITE_BOUND_PAYMENT_DOMAIN",domain);
+    vi.stubEnv("VITE_BOUND_PAYMENT_CHAIN_ID",chain);
+    const calls = [], height = record.height;
+    const block = JSON.parse(record.proof.value).block;
+    const t = { domain, chainId:chain, height:height-1, from:record.from, to:record.to, amount:record.amount, id:record.txid };
+    const h = { height, signed_blocks:height, finalized:height, threshold:3, payment_network_domain:domain,
+        chain_id:chain, synthetic_only:true, testnet:true };
+    const api = {
+        paymentNetworkDomain:domain,
+        head:async()=>{calls.push(["head"]);return h;},
+        publicBlocks:async(...a)=>{calls.push(["page",...a]);return {blocks:[block]};},
+        blockProof:async n=>{calls.push(["proof",n]);return {height,proof:record.proof};}
+    };
+    return { calls, block, api, h, t, get:(current=()=>true)=>confirmedByHeight35(api,t,current,async()=>{}) };
+}
+it("D checks a signed payment using only a public page and a certificate by height",async()=>{
+    const {calls,get}=byHeight35();
+    const q=await get();
+    expect(q.state).toBe("verified");
+    expect(q.record.txid).toBe(record.txid);
+    expect(calls).toEqual([["head"],["page",233,1],["proof",233]]);
+});
+it("D honors cancellation and a different network before reading a page",async()=>{
+    const f=byHeight35();
+    await expect(f.get(()=>false)).rejects.toThrow();
+    expect(f.calls).toEqual([]);
+    f.h.payment_network_domain="11".repeat(32);
+    await expect(f.get()).rejects.toThrow();
+    expect(f.calls).toEqual([["head"]]);
+});
+it("D refuses a gap, a different amount, and an unavailable proof without a txid fallback",async()=>{
+    for(const mode of ["missing","amount","proof"]){
+        const f=byHeight35();
+        if(mode==="missing") f.api.publicBlocks=async()=>({blocks:[]});
+        if(mode==="amount") f.t.amount++;
+        if(mode==="proof") f.api.blockProof=async()=>null;
+        f.api.txStatus=f.api.finality=vi.fn();
+        await expect(f.get()).rejects.toThrow();
+        expect(f.api.finality).not.toHaveBeenCalled();
+    }
+});
+it("D processes the whole returned page even after finding the expected transfer",async()=>{
+    const f=byHeight35();
+    const other=sample(234,1).record;
+    f.h.height=f.h.signed_blocks=f.h.finalized=234;
+    const heights=[];
+    f.api.publicBlocks=async()=>({blocks:[f.block,JSON.parse(other.proof.value).block]});
+    f.api.blockProof=async height=>{heights.push(height);return {height,proof:height===233?record.proof:other.proof};};
+    // The sample signs the same payload twice. A repeated transfer must not
+    // be silently counted as a second confirmation.
+    await expect(f.get()).rejects.toThrow();
+    expect(heights).toEqual([233,234]);
+});
+it("D does not interpret an empty observed interval as a confirmed payment",async()=>{
+    const f=byHeight35();
+    f.h.height=f.h.finalized=f.h.signed_blocks=232;
+    await expect(f.get()).rejects.toThrow();
+    expect(f.calls.every(([name])=>name==="head")).toBe(true);
+});

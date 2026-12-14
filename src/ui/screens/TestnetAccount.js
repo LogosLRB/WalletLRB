@@ -100,7 +100,7 @@ export function TestnetAccount({ receive }) {
             ${!data.history ? "История временно недоступна." : !data.history.length ? "Переводов пока нет." :
                 data.history.map(row => html`<p key=${row.txid}>
                     ${row.from === data.rid ? "Отправлено" : "Получено"} ${formatLgn(row.amount)}
-                    <br/><a href=${"/explorer/?q=" + row.txid}>${shortRid(row.txid, 10, 10)}</a>
+                    <br/><a href=${"/explorer/#lookup=" + row.txid}>${shortRid(row.txid, 10, 10)}</a>
                 </p>`)}
         <//>`}
     </div>`;

@@ -25,6 +25,7 @@ import { ridFromSession } from "../app.js";
 import { account27, dispose27 } from "../../stealth27.js";
 import * as walletStore from "../../wallet_store.js";
 import { sendStealthValue, RecipientNotRegisteredError } from "../../stealth_send.js";
+import { confirmedByHeight35 } from "../../height_receipt35.js";
 import { checkReleaseReceipt } from "../../round_finality.js";
 import { computeTxId } from "../../canonical.js";
 import { protectedAccount, signPinnedPayment, paymentReceipt } from "../../payment_policy.js";
@@ -69,7 +70,7 @@ export function Send({ single = null, initialRecipient = "" } = {}) {
     const okTxid = ticket?.chain === app.chain && ticket?.owner === owner ? ticket?.id : null;
     const receipt = reported?.ticket === ticket ? reported?.receipt : null;
     const label = {
-        pending: "Узел принял перевод. Ожидается финализация.",
+        pending: ticket?.once ? "Ожидается подтверждение перевода в блоке." : "Узел принял перевод. Ожидается финализация.",
         included: "Перевод в блоке. Ожидается финализация.",
         rejected: "Узел отклонил перевод.",
         expired: "Срок ожидания истёк. Проверьте историю перед повтором.",
@@ -84,6 +85,14 @@ export function Send({ single = null, initialRecipient = "" } = {}) {
     useEffect(() => {
         if (!okTxid || !ticket?.domain || !app.chain) return;
         let cancelled = false, timer, attempts = 0;
+        if (ticket.once) {
+            const current = () => !cancelled && mounted.current && getAppState().session === app.session &&
+                getAppState().chain === ticket.chain;
+            confirmedByHeight35(ticket.chain, ticket, current)
+                .then(receipt => { if (current()) { setErr(null); setReported({ ticket, receipt }); } })
+                .catch(() => { if (current()) setReported({ ticket, receipt:{state:"unknown", terminal:true} }); });
+            return () => { cancelled = true; };
+        }
         const check = async () => {
             let status;
             try {
@@ -132,10 +141,10 @@ export function Send({ single = null, initialRecipient = "" } = {}) {
     const balanceMicro = balance?.balance != null ? BigInt(balance.balance) : null;
     useEffect(() => {
         let current = true;
-        if (hybrid) app.chain?.balance(fromRid).then(value => { if (current) setHybridBalance(value); })
+        if (hybrid && !initialRecipient) app.chain?.balance(fromRid).then(value => { if (current) setHybridBalance(value); })
             .catch(() => { if (current) setHybridBalance(null); });
         return () => { current = false; };
-    }, [hybrid, fromRid, app.chain, okTxid]);
+    }, [hybrid, fromRid, app.chain, okTxid, initialRecipient]);
 
     function parseLgnInput(s) {
         // "1" / "1.5" / ".25" → micro-LGN BigInt. Reject negatives,
@@ -170,7 +179,7 @@ export function Send({ single = null, initialRecipient = "" } = {}) {
 
     async function submitTx() {
         if (once && (!testnet21 || import.meta.env?.VITE_LOGOS_STEALTH27 !== "1" ||
-            (initialRecipient && (recipient !== initialRecipient || ticket)))) return;
+            ticket || (initialRecipient && recipient !== initialRecipient))) return;
         setErr(null);
         setTicket(null);
         if (!app.chain || !app.session) {
@@ -216,7 +225,7 @@ export function Send({ single = null, initialRecipient = "" } = {}) {
             return;
         }
 
-        let temporary;
+        let temporary, submitted;
         active.current = true;
         setBusy(true);
         try {
@@ -233,7 +242,8 @@ export function Send({ single = null, initialRecipient = "" } = {}) {
                     { label: "Комиссия", value: `${formatLgn(feeMicro)} · ${feeTier}` },
                 ],
                 requiredText: checked.contact ? undefined : recipientTrim,
-                note: "Сверьте полный адрес с получателем. Код помогает заметить ошибки ввода.",
+                note: once ? "В блоке будут видны оба адреса, сумма и время. Сверьте полный адрес. Узел получит запрос баланса отправителя." :
+                    "Сверьте полный адрес с получателем. Код помогает заметить ошибки ввода.",
                 noteKind: "warn",
                 confirmLabel: "Подтвердить и отправить",
                 cancelLabel: "Отмена",
@@ -266,6 +276,10 @@ export function Send({ single = null, initialRecipient = "" } = {}) {
                     chain: app.chain,
                     senderSecrets,
                     confirmedDomain: account.domain,
+                    onDispatch: once ? (id,head) => {
+                        submitted = { id, domain:account.domain, chain:app.chain, owner, once:true, height:head.finalized,
+                            chainId:head.chain_id, from:fromRid, to:recipientTrim, amount:Number(amount) };
+                    } : null,
                     stillCurrent: () => mounted.current && getAppState().session === app.session && getAppState().chain === app.chain,
                     from: fromRid,
                     to: recipientTrim,
@@ -274,7 +288,7 @@ export function Send({ single = null, initialRecipient = "" } = {}) {
                 });
             }
             if (getAppState().session !== app.session || getAppState().chain !== app.chain) return;
-            setTicket({ id: txid, chain: app.chain, owner, domain: !stealth && committed ? account.domain : null });
+            setTicket(submitted ?? { id: txid, chain: app.chain, owner, domain: !stealth && committed ? account.domain : null });
             if (!once) {
                 await walletStore.appendList(
                     "activity",
@@ -300,6 +314,11 @@ export function Send({ single = null, initialRecipient = "" } = {}) {
             setContactAddress("");
             setAmountLgn("");
         } catch (e) {
+            if (submitted && mounted.current && getAppState().session === app.session && getAppState().chain === app.chain) {
+                setTicket(submitted);
+                setErr("Нет подтверждения приёма. Идёт проверка по блокам. Не повторяйте перевод.");
+                return;
+            }
             const offer = testnet21 ? null : deferredFeeFromRefusal(e?.body);
             if (offer !== null) {
                 setDeferredOffer({ rid: fromRid, fee: offer });
@@ -316,6 +335,16 @@ export function Send({ single = null, initialRecipient = "" } = {}) {
             active.current = false;
             setBusy(false);
         }
+    }
+
+    function savePublicReceipt() {
+        if (!receipt?.record || !okTxid || receipt.state !== "verified") return;
+        const object = URL.createObjectURL(new Blob([JSON.stringify(receipt.record)], {type:"application/json"}));
+        const link = document.createElement("a");
+        link.href = object;
+        link.download = "logos-public-receipt.json";
+        link.click();
+        setTimeout(() => URL.revokeObjectURL(object), 30000);
     }
 
     async function savePaymentContact() {
@@ -373,7 +402,7 @@ export function Send({ single = null, initialRecipient = "" } = {}) {
                 Прежний счёт раскрывает открытый ключ. Для этого режима нет привязки подписи к сети.
             <//>`}
             <p class="balance-line">
-                Доступно: <strong>${formatLgn(balanceMicro)}</strong>
+                ${initialRecipient ? "Баланс будет запрошен после подтверждения." : "Доступно " + formatLgn(balanceMicro)}
             </p>
 
             ${contacts.length > 0 && html`<label class="field">
@@ -456,10 +485,10 @@ export function Send({ single = null, initialRecipient = "" } = {}) {
             ${err ? html`<${Notice} kind="error">${err}<//>` : null}
 
             <div class="btn-stack">
-                <${Button} kind="primary" busy=${busy} disabled=${!fromRid || !!(ticket && initialRecipient)} onClick=${submitTx}>
+                <${Button} kind="primary" busy=${busy} disabled=${!fromRid || !!(ticket && once)} onClick=${submitTx}>
                     Отправить
                 <//>
-                <${Button} kind="secondary" disabled=${busy || !!(ticket && initialRecipient)} onClick=${clearForm}>
+                <${Button} kind="secondary" disabled=${busy || !!(ticket && once)} onClick=${clearForm}>
                     Очистить
                 <//>
             </div>
@@ -467,6 +496,10 @@ export function Send({ single = null, initialRecipient = "" } = {}) {
 
         ${okTxid ? html`<${Card} title="Статус перевода" kind=${receipt?.state === (testnet21 ? "verified" : "finalized") ? "success" : undefined}>
             <p role="status">${label}</p>
+            ${ticket.once && html`<p>Проверка по публичным блокам. Запрос по ID платежа не отправляется.</p>`}
+            ${receipt?.record && html`<p>Файл содержит публичные данные подписанного блока.</p>
+                <${Button} kind="secondary" onClick=${savePublicReceipt}>Сохранить публичную квитанцию<//>
+                <p><a href="/explorer/#local" target="_blank" rel="noopener noreferrer">Проверить файл локально</a></p>`}
             <div class="kv-row">
                 <span class="kv-label">TXID</span>
                 <span class="kv-value is-mono">${shortRid(okTxid, 10, 10)}</span>
@@ -496,6 +529,7 @@ async function sendTransparentV559Compat({
     chain,
     senderSecrets,
     confirmedDomain,
+    onDispatch,
     stillCurrent,
     from,
     to,
@@ -513,6 +547,7 @@ async function sendTransparentV559Compat({
         : signLgnTransferV559({ ...fields, ...senderSecrets });
 
     const expected = committedSender ? computeTxId({ ...body, pq_public_key: senderSecrets.mlDsaPk }) : null;
+    if (committedSender && onDispatch) onDispatch(expected, head);
     const resp = committedSender ? await chain.submitTxFull(body) : await chain.submitTx(body);
     if (!resp?.ok) {
         const msg = resp?.info ?? "(no info)";

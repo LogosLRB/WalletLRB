@@ -52,8 +52,8 @@ import { Messenger, MessengerAccess } from "./screens/Messenger.js";
 import { Contacts } from "./screens/Contacts.js";
 import { Staking } from "./screens/Staking.js";
 import { Splash } from "./screens/Splash.js";
-import { Unlock } from "./screens/Unlock.js";
-import { BottomNav, ResonanceBg, ResonanceFooter, Topbar } from "./components.js";
+import { Unlock, openPrimaryAccount, sessionRoute } from "./screens/Unlock.js";
+import { BottomNav, Button, Card, ResonanceBg, ResonanceFooter, Topbar } from "./components.js";
 import { VerifyHost } from "./verify.js";
 import { startAutoLock } from "./auto_lock.js";
 
@@ -98,8 +98,13 @@ export async function boot() {
 // ─── App component ──────────────────────────────────────────────
 
 export function App() {
-    const [route, navigate] = useRoute();
+    const [requestedRoute, navigate] = useRoute();
     const app = useAppState();
+    const route = sessionRoute(app.session, requestedRoute);
+    const onlyOnce = app.session?.stealthOnly35 === true;
+    useEffect(() => {
+        if (onlyOnce && requestedRoute !== route) navigate(route);
+    }, [onlyOnce, requestedRoute, route, navigate]);
     const [booted, setBooted] = useState(false);
     const [storageSession, setStorageSession] = useState(null);
     const [chatSession, setChatSession] = useState(null);
@@ -272,9 +277,17 @@ export function App() {
                 navigate("/unlock");
             }}
         />
-        <main class="app-main">${body}</main>
+        <main class="app-main">
+            ${onlyOnce && html`<${Card} title="Только разовые адреса">
+                <p>При переходе на основной счёт сервер увидит его адрес, запросы баланса и истории.
+                    Для нового кошелька также отправится публичная заявка на 100 тестовых LGN.</p>
+                <${Button} kind="secondary" onClick=${() => openPrimaryAccount(app.session)}>
+                    Открыть основной счёт<//>
+            <//>`}
+            ${body}
+        </main>
         <${ResonanceFooter} />
-        <${BottomNav} testnet21=${testnet21} route=${route} onNavigate=${navigate} />
+        ${!onlyOnce && html`<${BottomNav} testnet21=${testnet21} route=${route} onNavigate=${navigate} />`}
         <${VerifyHost} />
     </div>`;
 }

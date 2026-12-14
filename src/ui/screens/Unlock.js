@@ -13,7 +13,7 @@ import * as keystore from "../../keystore/index.js";
 import { KeystoreWrongPasswordError } from "../../keystore/errors.js";
 import { html } from "../htm.js";
 import { setRoute } from "../router.js";
-import { setAppState, useAppState } from "../state.js";
+import { getAppState, setAppState, useAppState } from "../state.js";
 import {
     Button,
     Card,
@@ -23,6 +23,22 @@ import {
 
 const MAX_WRONG_BEFORE_COOLDOWN = 5;
 const COOLDOWN_SECONDS = 30;
+
+const canOpenStealthOnly = import.meta.env?.VITE_LOGOS_TESTNET21 === "1" &&
+    import.meta.env?.VITE_LOGOS_STEALTH27 === "1";
+
+// Bind the gate to this unlocked session, never to editable URL state. The
+// grant marker belongs to the normal entry and stays intact for a later visit.
+export function sessionRoute(session, route) {
+    return session?.stealthOnly35 === true ? "/stealth" : route;
+}
+
+export function openPrimaryAccount(session) {
+    if (!session?.stealthOnly35 || session.locked || getAppState().session !== session) return;
+    session.stealthOnly35 = false;
+    setRoute("/dashboard");
+    setAppState({ session });
+}
 
 export function Unlock() {
     const { newTestnetWallet } = useAppState();
@@ -43,8 +59,8 @@ export function Unlock() {
     const onCooldown = remaining > 0;
     void tick; // keep tick in deps so useEffect cleanup fires correctly
 
-    async function submit() {
-        if (onCooldown) return;
+    async function submit(onlyOnce = false) {
+        if (busy || onCooldown || (onlyOnce && !canOpenStealthOnly)) return;
         if (pw.length === 0) {
             setErr("Введите пароль.");
             return;
@@ -54,8 +70,9 @@ export function Unlock() {
         try {
             const session = await keystore.unlock(pw);
             setPw("");
-            setAppState({ session, newTestnetWallet: false });
-            setRoute("/dashboard");
+            if (onlyOnce) session.stealthOnly35 = true;
+            setAppState({ session, newTestnetWallet: false, balance: null, head: null });
+            setRoute(sessionRoute(session, "/dashboard"));
         } catch (e) {
             if (e instanceof KeystoreWrongPasswordError) {
                 const next = wrongCount + 1;
@@ -85,7 +102,7 @@ export function Unlock() {
             </header>
             <${Card}>
                 ${newTestnetWallet && html`<p role="status">Кошелёк создан. Введите пароль ещё раз и нажмите
-                    «Разблокировать». При первом входе кошелёк отправит публичную заявку на 100 тестовых LGN.
+                    «Разблокировать». При первом обычном входе кошелёк отправит публичную заявку на 100 тестовых LGN.
                     Дождитесь подтверждения на главном экране.</p>`}
                 <${PasswordField}
                     label="Пароль"
@@ -104,8 +121,14 @@ export function Unlock() {
                     <${Button}
                         busy=${busy}
                         disabled=${onCooldown}
-                        onClick=${submit}
+                        onClick=${() => submit()}
                     >Разблокировать<//>
+                    ${canOpenStealthOnly && html`<div>
+                        <${Button} kind="secondary" disabled=${busy || onCooldown}
+                            onClick=${() => submit(true)}>Только разовые адреса<//>
+                        <p>Открыть без запроса баланса и истории основного счёта.
+                            Публичная заявка на LGN откладывается до обычного входа.</p>
+                    </div>`}
                     <${Button}
                         kind="ghost"
                         onClick=${() => setRoute("/onboarding")}
