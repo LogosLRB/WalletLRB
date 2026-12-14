@@ -137,7 +137,11 @@ export function Shielded() {
             ${error && html`<${Notice} kind="error">${error}<//>`}
             ${view && html`
                 <div class="balance-headline"><span class="balance-amount">${formatLgn(String(view.balance))}</span></div>
-                <p>Скрытых нот: ${free.length}. Всего нот в пуле: ${view.count}.</p>`}
+                <p>Скрытых нот: ${free.length}. Всего нот в пуле: ${view.count}.</p>
+                ${free.length > 0 && html`<details><summary>Ваши скрытые ноты и заметки</summary>
+                    <ul>${free.map(n => html`<li key=${n.index}>${formatLgn(String(n.value))}, блок ${n.height}${n.memo
+                        ? html`. Заметка отправителя (не проверяется сетью): «${n.memo}»` : ""}</li>`)}</ul>
+                </details>`}`}
             ${k && html`<details><summary>Скрытый адрес для получения</summary>
                 <p>Адрес содержит открытые ключи X25519 и ML-KEM-768 для шифрования нот.</p>
                 <code class="rid-full">${k.address.slice(0, 48)}…</code>

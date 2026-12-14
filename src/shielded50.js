@@ -268,7 +268,8 @@ export async function submit50(chain, built) {
 /** Wait until both nullifiers of the operation are published (re-submitting while queued). */
 export async function settle50(chain, built, { stillCurrent = () => true, timeoutMs = 20 * 60 * 1000, everyMs = 8000 } = {}) {
     const start = Date.now();
-    let last = 0;
+    // The caller has just submitted; repeat only if the operation is still unpublished 2 minutes later.
+    let last = start;
     while (Date.now() - start < timeoutMs) {
         need(stillCurrent(), "Сеанс изменился.");
         const s = await chain.shieldedNullifier(built.op.nf[0]);
