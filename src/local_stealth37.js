@@ -36,7 +36,10 @@ export async function liveHead37(chain, session, current) {
     const failure = () => Error("Не удалось подтвердить сеть Testnet. Сетевое действие отменено.");
     if (!current() || session.locked) throw failure();
     let head;
-    try { head = await chain.head(); } catch { throw failure(); }
+    try { head = await chain.head(); } catch (e) {
+        if (e?.kind === "transport") throw e;
+        throw failure();
+    }
     if (!current() || session.locked ||
         !protectedAccount(head, chain.paymentNetworkDomain, session.secrets).address ||
         head.chain_id !== import.meta.env.VITE_BOUND_PAYMENT_CHAIN_ID ||

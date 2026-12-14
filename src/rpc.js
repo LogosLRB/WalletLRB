@@ -38,6 +38,22 @@ import { asU64 } from "./uint.js";
 //                               path the wallet's stealth scan loop uses
 //                               by default in S1d.
 
+// These are node reports of the two internal hops. They cannot attest the
+// browser handshake, the Cloudflare tunnel or the identity of a validator.
+export function strictTransport45(head) {
+    const peer = head?.peer_tls, rpc = head?.private_rpc_tls;
+    return peer?.version === "1.3" && peer.strict === true &&
+        peer.hybrid_group === "X25519MLKEM768" && peer.classical_peers_since_start === 0 &&
+        rpc?.service === "private-rpc-26" && rpc.tls === "1.3" &&
+        rpc.group === "X25519MLKEM768" && rpc.tls_required === true &&
+        rpc.http_connections === 0;
+}
+
+const privateRequest = () => import.meta.env?.VITE_LOGOS_TESTNET21 === "1" ? {
+    mode: "same-origin", credentials: "omit", cache: "no-store",
+    redirect: "error", referrerPolicy: "no-referrer",
+} : {};
+
 export class RpcError extends Error {
     constructor(message, kind, cause) {
         super(message);
@@ -142,6 +158,8 @@ export class ChainClient {
             h.finalized < 0 || h.finalized > h.height) {
             throw new RpcParseError(new Error("Inconsistent chain heights"));
         }
+        if (import.meta.env?.VITE_LOGOS_TESTNET21 === "1" && !strictTransport45(h))
+            throw new RpcError("Узел не подтвердил обязательный гибридный TLS 1.3 для RPC и связи между узлами. Повторите позже.", "transport");
         return h;
     }
 
@@ -458,6 +476,7 @@ export class ChainClient {
         try {
             resp = await fetch(url, {
                 method: "GET",
+                ...privateRequest(),
                 signal: AbortSignal.timeout(this.timeoutMs),
             });
         } catch (e) {
@@ -494,6 +513,7 @@ export class ChainClient {
             resp = await fetch(this.baseUrl + path, {
                 method: "GET",
                 headers: headers ?? undefined,
+                ...privateRequest(),
                 signal: AbortSignal.timeout(this.timeoutMs),
             });
         } catch (e) {
@@ -510,6 +530,7 @@ export class ChainClient {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify(body),
+                ...privateRequest(),
                 signal: AbortSignal.timeout(this.timeoutMs),
             });
         } catch (e) {
@@ -525,6 +546,7 @@ export class ChainClient {
             resp = await fetch(this.walletApiBase + path, {
                 method: "GET",
                 headers: headers ?? undefined,
+                ...privateRequest(),
                 signal: AbortSignal.timeout(this.timeoutMs),
             });
         } catch (e) {
@@ -544,6 +566,7 @@ export class ChainClient {
                     ...(headers ?? {}),
                 },
                 body: JSON.stringify(body),
+                ...privateRequest(),
                 signal: AbortSignal.timeout(this.timeoutMs),
             });
         } catch (e) {

@@ -5,7 +5,7 @@ import { Button, Card, CopyPill, Notice, formatLgn } from "../components.js";
 import { getAppState, setAppState, useAppState } from "../state.js";
 import { liveHead37, localStealth37 } from "../../local_stealth37.js";
 import { stealthRid } from "../../once44.js";
-import { lastIssued27, address27, dispose27, reserve27, invite27, inviteCode27, seal27, open27, scan27, matchReceipt28 } from "../../stealth27.js";
+import { lastIssued27, address27, dispose27, reserve27, invite27, inviteCode27, seal27, open27, scan27, recentWindow45, matchReceipt28 } from "../../stealth27.js";
 import { Send } from "./Send.js";
 
 const integer = (v, min = 1) => {
@@ -40,8 +40,10 @@ export function StealthD() {
     const [from, setFrom] = useState(""), [to, setTo] = useState("");
     const [receipt, setReceipt] = useState(null);
     const [scan, setScan] = useState(null), [progress, update] = useState("");
+    const [recent, showRecent] = useState(null);
+    const generation = useRef(0);
     const running = useRef(false), alive = useRef(false), invite = useRef(null), expiry = useRef(null);
-    const valid = () => alive.current && !!session && getAppState().session === session && getAppState().chain === chain;
+    const valid = () => alive.current && !!session && !session.locked && getAppState().session === session && getAppState().chain === chain;
     const discard = () => {
         clearTimeout(expiry.current);
         if (invite.current) {
@@ -52,6 +54,14 @@ export function StealthD() {
     };
     useEffect(() => {
         alive.current = true;
+        const conceal = () => {
+            generation.current++;
+            showRecent(null); setReceipt(null); setScan(null); update("");
+        };
+        const visibility = () => { if (document.hidden) conceal(); };
+        conceal();
+        document.addEventListener("visibilitychange", visibility);
+        window.addEventListener("pagehide", conceal);
         ready(null); setCounter(null); setReceipt(null); setSpend(null); setPay(""); setTicket(null); setScan(null);
         setQuestion(""); setResponse(""); setOffer(""); setSealed(""); setIndex(""); setCursor("");
         fail(""); update(""); running.current = false; lock(false);
@@ -76,8 +86,13 @@ export function StealthD() {
             setAppState({ head });
             setFrom(String(Math.max(1, head.finalized - 49))); setTo(String(head.finalized));
             ready({ session, chain, chainId:head.chain_id, domain:chain.paymentNetworkDomain });
-        })().catch(() => { if (valid()) fail("Не удалось подтвердить профиль Testnet. Вернитесь на главный экран и повторите."); });
-        return () => { alive.current = false; discard(); };
+        })().catch(e => { if (valid()) fail(e?.kind === "transport" ? e.message : "Не удалось подтвердить профиль Testnet. Вернитесь на главный экран и повторите."); });
+        return () => {
+            alive.current = false; generation.current++;
+            document.removeEventListener("visibilitychange", visibility);
+            window.removeEventListener("pagehide", conceal);
+            discard();
+        };
     }, [session, chain]);
     const good = net && net.session === session && net.chain === chain;
     if (!good) return html`<div class="screen" role="status">${error || "Сверяем сеть…"}</div>`;
@@ -96,7 +111,7 @@ export function StealthD() {
         setTicket(null); setResponse("");
         const i = await reserve27(session.secrets, domain, after);
         if (!valid()) return;
-        setCursor(String(i)); setCounter(i);
+        showRecent(null); setCursor(String(i)); setCounter(i);
         const address = address27(session.secrets, domain, i);
         const result = code ? await seal27(session.secrets, domain, i, question) : "";
         if (valid()) {
@@ -156,6 +171,28 @@ export function StealthD() {
         if (!valid()) return;
         setAppState({ head });
         setSpend(ticket);
+    });
+    const recentSearch = before => run(async () => {
+        const epoch = generation.current;
+        const current = () => valid() && !document.hidden && generation.current === epoch;
+        if (!current()) return;
+        // A failed attempt at an earlier page must not move the cursor.
+        if (before === null) showRecent(null);
+        update("Сверяем сеть…");
+        try {
+            const head = await liveHead37(chain, session, current);
+            if (!current()) return;
+            const range = recentWindow45(counter, head.finalized, before);
+            const pin = import.meta.env.VITE_LOGOS_SEAT25_PIN, at = import.meta.env.VITE_LOGOS_SEAT25_ACTIVATION;
+            const seat = pin === undefined && at === undefined ? null : { pin, activation:Number(at) };
+            update("Проверяем блоки " + range.from + "–" + range.to + "…");
+            const result = await scan27({chain,root:session.secrets,domain,chainId:net.chainId,seat,
+                ...range,current,onPage:h => { if (current()) update("Проверен блок " + h); }});
+            if (current()) showRecent(result);
+        } catch (e) {
+            if (current()) throw e?.kind === "transport" ? e :
+                Error("Не удалось проверить весь диапазон. Повторите проверку позже.");
+        }
     });
     const search = run(async () => {
         setScan(null);
@@ -223,6 +260,21 @@ export function StealthD() {
                 })}>Показать последний счёт · № ${counter}<//>`}
             ${ticket?.previous && html`<p>Счёт № ${ticket.index}. Запрос баланса будет виден узлу.</p>
                 <${Button} disabled=${busy} kind="secondary" onClick=${openAccount}>Открыть разовый счёт<//>`}
+            ${counter > 0 && html`
+                <${Button} kind="secondary" disabled=${busy} onClick=${recentSearch(null)}>Проверить поступления<//>
+                <p>Проверим на устройстве до 32 последних номеров и 32 блоков. Сервер увидит ваш IP и запрошенные блоки. Номера адресов и совпадения останутся на устройстве.</p>
+                ${busy && progress && html`<p role="status">${progress}</p>`}
+                ${recent && html`<div aria-live="polite">
+                    <p data-once="recent-range">Блоки ${recent.from}–${recent.to} · номера ${recent.first}–${recent.last}.</p>
+                    ${!recent.rows.length && html`<p data-once="recent-empty">В просмотренных блоках совпадений нет.</p>`}
+                    ${recent.rows.map(r => html`<p data-once="recent-match" key=${r.txid}>
+                        Получено ${formatLgn(r.amount)} · № ${r.index} · блок ${r.height}
+                        <${Button} disabled=${busy} kind="secondary" onClick=${() => saveReceipt(r)}>Скачать квитанцию блока<//>
+                    </p>`)}
+                    <p>Проверка не подтверждает полноту истории или текущий баланс. В квитанции видны публичные данные блока.</p>
+                    ${recent.from > 1 && html`<${Button} kind="secondary" disabled=${busy} onClick=${recentSearch(recent.from)}>Предыдущие 32 блока<//>`}
+                    <${Button} kind="secondary" disabled=${busy} onClick=${() => showRecent(null)}>Скрыть результат<//>
+                </div>`}`}
             ${error && html`<${Notice} kind="error">${error}<//>`}
         <//>
         <details class="once-more">

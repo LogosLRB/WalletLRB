@@ -18,5 +18,5 @@ export async function verifyHistory(chain, head, owner, row, current) {
     const record = recordFromHeight(envelope, block, tx);
     const result = checkReleaseReceipt(record, row.txid, h, head.payment_network_domain);
     return result.verified && result.from === row.from && result.to === row.to &&
-        result.amount === row.amount && result.nonce === row.nonce && valid() ? result : null;
+        result.amount === row.amount && result.nonce === row.nonce && valid() ? { ...result, record } : null;
 }

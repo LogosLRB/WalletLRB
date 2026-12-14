@@ -8,11 +8,11 @@ import { Card, Button, Notice, CopyPill, formatLgn, shortRid } from "../componen
 import { grantAtHeight38, retryLocator38, registerNewAccount, registrationOffer } from "../../registration33.js";
 import { protectedAccount } from "../../payment_policy.js";
 
-function downloadGrant(grant) {
+function downloadGrant(grant, name = "logos-testnet-grant.json") {
     const link = document.createElement("a");
     const url = URL.createObjectURL(new Blob([grant.file], { type: "application/json" }));
     link.href = url;
-    link.download = "logos-testnet-grant.json";
+    link.download = name;
     link.click();
     setTimeout(() => URL.revokeObjectURL(url), 30000);
 }
@@ -55,6 +55,12 @@ function PaymentHistory({ view, current, row }) {
     const [busy, checking] = useState(false);
     const [answer, setAnswer] = useState(null);
     const status = answer?.row === row ? answer : null;
+    const [publicRow, disclose] = useState(null);
+    useEffect(() => {
+        const hide = () => { if (document.hidden) disclose(null); };
+        document.addEventListener("visibilitychange", hide);
+        return () => document.removeEventListener("visibilitychange", hide);
+    }, []);
     async function check() {
         if (busy || !current()) return;
         checking(true);
@@ -66,13 +72,24 @@ function PaymentHistory({ view, current, row }) {
     }
     return html`<div class="history-payment">
         <p>${row.from === view.rid ? "Отправлено" : "Получено"} ${formatLgn(row.amount)}
-            <br/><a href=${"/explorer/#lookup=" + row.txid}>${shortRid(row.txid, 10, 10)}</a></p>
+            · блок ${row.height}</p>
         <button type="button" class="signature-check" onClick=${check} disabled=${busy}>
             ${busy ? "Проверяем…" : "Проверить подписи"}</button>
         ${status && html`<p role="status">${status.receipt
             ? "Блок " + row.height + ". Проверены обе подписи отправителя и " + status.receipt.voters.length +
               " из 4 валидаторов · Ed25519 и ML-DSA-65."
             : "Подписи не подтверждены. Обновите историю и повторите проверку."}</p>`}
+        ${status?.receipt && html`<p>Файл содержит публичные данные блока.
+            <button type="button" class="signature-check" onClick=${() => {
+                if (current()) downloadGrant({file:JSON.stringify(status.receipt.record)}, "logos-receipt-" + row.height + ".json");
+            }}>Сохранить квитанцию</button>
+            <a href="/explorer/#local" rel="noopener noreferrer" target="_blank">Проверить файл локально</a></p>`}
+        <details open=${publicRow === row} onToggle=${e => disclose(e.currentTarget.open && !document.hidden ? row : null)}>
+            <summary>Публичный поиск</summary>
+            ${publicRow === row && html`<p>Идентификатор попадёт в ссылку и может сохраниться в истории браузера.
+                Эксплорер отправит его серверу после нажатия «Найти».</p>
+                <a href=${"/explorer/#lookup=" + row.txid} rel="noreferrer noopener">${shortRid(row.txid, 10, 10)}</a>`}
+        </details>
     </div>`;
 }
 
@@ -125,11 +142,11 @@ export function TestnetAccount({ receive }) {
                 (row.from === rid || row.to === rid) && /^[a-f0-9]{64}$/.test(row.txid) &&
                 Number.isSafeInteger(row.amount) && row.amount > 0) ? rows : null;
             show({ ...view, history });
-        })().catch(() => {
+        })().catch(e => {
             if (!current()) return;
             update(null);
             if (requested && !session.grant33) retry(30000);
-            fail("Невозможно подтвердить счёт и сеть. Проверьте подключение и повторите.");
+            fail(e?.kind === "transport" ? e.message : "Невозможно подтвердить счёт и сеть. Проверьте подключение и повторите.");
         });
         return () => { cancelled = true; clearTimeout(timer); };
     }, [session, chain, seq, receive]);

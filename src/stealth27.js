@@ -214,3 +214,13 @@ export async function scan27({chain,root,domain,chainId,first,last,from,to,seat,
     }
     return {first,last,from,to,rows};
 }
+
+// Limit the page by public heights only. The local high-water mark, derived
+// addresses and matches never select an RPC method, page size or proof.
+export function recentWindow45(last, finalized, before = null) {
+    n32(last);
+    requireOK(Number.isSafeInteger(finalized) && finalized > 0);
+    requireOK(before === null || (Number.isSafeInteger(before) && before > 1 && before - 1 <= finalized));
+    const to = before === null ? finalized : before - 1;
+    return { first:Math.max(1, last - 31), last, from:Math.max(1, to - 31), to };
+}

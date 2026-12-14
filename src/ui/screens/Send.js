@@ -74,8 +74,8 @@ export function Send({ single = null, initialRecipient = "" } = {}) {
             const policy = protectedAccount(head, app.chain.paymentNetworkDomain, app.session.secrets);
             if (policy.error) { setErr(policy.error); return; }
             setAppState({ head });
-        }).catch(() => {
-            if (current()) setErr("Не удалось проверить сеть. Обновите счёт и повторите.");
+        }).catch(e => {
+            if (current()) setErr(e?.kind === "transport" ? e.message : "Не удалось проверить сеть. Обновите счёт и повторите.");
         });
         return () => { active = false; };
     }, [mainForm, app.chain, app.session, app.head, reloadId]);
@@ -621,9 +621,13 @@ async function sendTransparentV559Compat({
     fee,
 }) {
     const committedSender = from.startsWith(committedAddressPrefix);
-    const [balance, head] = await Promise.all([
-        chain.balance(from), committedSender ? chain.head() : null,
-    ]);
+    const head = committedSender ? await chain.head() : null;
+    if (committedSender) {
+        const profile = protectedAccount(head, chain.paymentNetworkDomain, senderSecrets);
+        if (!stillCurrent() || profile.address !== from || profile.domain !== confirmedDomain)
+            throw new Error(profile.error ?? "Счёт или сеть изменились. Подтвердите перевод заново.");
+    }
+    const balance = await chain.balance(from);
     if (!stillCurrent() || balance.rid !== from) throw new Error("Счёт изменился. Подтвердите перевод заново.");
     if (committedSender) requireFunds(balance.balance, amount, fee);
     const fields = { from, to, amount, fee, nonce: asU64(balance.nonce) + 1n };
