@@ -3,8 +3,51 @@ import { useEffect, useState } from "preact/hooks";
 import { html } from "../htm.js";
 import { getAppState, setAppState, useAppState } from "../state.js";
 import { Card, Button, Notice, CopyPill, formatLgn, shortRid } from "../components.js";
-import { registerNewAccount, registrationOffer } from "../../registration33.js";
+import { grantAtHeight38, retryLocator38, registerNewAccount, registrationOffer } from "../../registration33.js";
 import { protectedAccount } from "../../payment_policy.js";
+
+function downloadGrant(grant) {
+    const link = document.createElement("a");
+    const url = URL.createObjectURL(new Blob([grant.file], { type: "application/json" }));
+    link.href = url;
+    link.download = "logos-testnet-grant.json";
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 30000);
+}
+
+function GrantFile({ view, current }) {
+    const [height, setHeight] = useState("");
+    const [status, setStatus] = useState(null);
+    const [busy, setBusy] = useState(false);
+    const confirmed = view.grant?.file ? view.grant : status?.view.head === view.head ? status.grant : null;
+    async function read() {
+        if (busy || !current() || !/^[1-9][0-9]{0,14}$/.test(height)) return;
+        setBusy(true);
+        setStatus(null);
+        let grant = null;
+        try {
+            grant = await grantAtHeight38(view.chain, { address: view.rid, domain: view.head.payment_network_domain },
+                Number(height), current);
+        } catch { /* No certificate is a safe failure. */ }
+        if (current()) setStatus({ view, grant });
+        setBusy(false);
+    }
+    return html`<details>
+        <summary>Квитанция выдачи 100 LGN</summary>
+        <p>Проверяется выдача для этого адреса. Текущий баланс проверяйте отдельно.</p>
+        ${!view.grant?.file && html`<p>Запрос по высоте блока не создаёт новую заявку.</p>
+            <label>Высота блока выдачи
+                <input inputmode="numeric" autocomplete="off" disabled=${busy} value=${height}
+                    onInput=${e => { setHeight(e.currentTarget.value); setStatus(null); }} />
+            </label>
+            <${Button} kind="secondary" disabled=${busy || !/^[1-9][0-9]{0,14}$/.test(height)}
+                onClick=${read}>Проверить выдачу по высоте<//>
+            ${status?.view.head === view.head && html`<p role="status">${confirmed?.text ?? "Выдача для этого адреса не подтверждена."}</p>`}`}
+        ${confirmed && html`<p>Файл содержит публичный адрес, данные блока и подписи.</p>
+            <${Button} kind="secondary" onClick=${() => { if (current()) downloadGrant(confirmed); }}>Сохранить квитанцию выдачи<//>
+            <p><a href="/explorer/#local" target="_blank" rel="noopener noreferrer">Проверить квитанцию локально</a></p>`}
+    </details>`;
+}
 
 // A history entry is an index record. Only a separate node receipt asserts finality.
 export function TestnetAccount({ receive }) {
@@ -83,8 +126,17 @@ export function TestnetAccount({ receive }) {
                     <${Button} onClick=${requestGrant}>Запросить 100 тестовых LGN<//>
                 `}
                 ${data.grant?.retry && html`
-                    <${Button} onClick=${reload}>Повторить запрос<//>
+                    <${Button} onClick=${reload}>${data.grant.proofOnly ? "Повторить проверку" : "Повторить запрос"}<//>
                 `}
+                ${data.grant?.proofOnly && html`
+                    <${Button} kind="secondary" onClick=${() => {
+                        if (!sameAccount()) return;
+                        retryLocator38(chain, session, { address: data.rid, domain: data.head.payment_network_domain });
+                        reload();
+                    }}>Повторно отправить заявку на выдачу<//>
+                `}
+                ${(data.grant?.file || (!data.grant?.wait && data.head.distribution?.issued > 0)) &&
+                    html`<${GrantFile} view=${data} current=${sameAccount} />`}
                 <p>Финализирован блок ${data.head.finalized}</p>
                 <code class="rid-full">${data.rid}</code>
                 <${CopyPill} text=${data.rid} label="Скопировать адрес" />

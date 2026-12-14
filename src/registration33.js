@@ -56,6 +56,33 @@ function unavailable(stage, error) {
         wait, retry: true };
 }
 
+// A confirmed response is only a locator for a public certificate. Never
+// sign or submit again merely because retrieval of that certificate failed.
+const locators = new WeakMap();
+function same(locator, chain, policy) {
+    return locator && locator.chain === chain && locator.rid === policy.address &&
+        locator.domain === policy.domain;
+}
+export function retryLocator38(chain, session, policy) {
+    if (!session.locked && !session.grant33 && same(locators.get(session), chain, policy))
+        locators.delete(session);
+}
+
+// A restored account can request its own public receipt by height. No signing,
+// account lookup, new grant, or change of the wallet balance is performed.
+export async function grantAtHeight38(chain, policy, height, current) {
+    if (!current() || !Number.isSafeInteger(height) || height < 1 ||
+        policy.domain !== import.meta.env?.VITE_BOUND_PAYMENT_DOMAIN ||
+        chain.paymentNetworkDomain !== policy.domain) return null;
+    const record = await chain.registrationProof33(height);
+    if (!current()) return null;
+    const result = verifyRegistration33(record, { domain: policy.domain,
+        chain: import.meta.env?.VITE_BOUND_PAYMENT_CHAIN_ID, rid: policy.address, height });
+    if (!result.verified || result.micro !== micro) return null;
+    return Object.freeze({ height, rid: result.rid, domain: policy.domain, file: JSON.stringify(record),
+        text: "Подписи проверены. Выдача 100 тестовых LGN в блоке " + height + "." });
+}
+
 // Navigating between dashboard and receive must not submit in parallel.
 const submissions = new WeakMap();
 function submit(chain, session, head, policy, manual) {
@@ -82,39 +109,58 @@ export async function registerNewAccount(chain, session, head, policy, current) 
     if (!current() || session.locked) return null;
     if (!activeRegistration(head)) return inactive;
     const previous = session.grant33;
-    if (previous?.domain === policy.domain && previous.rid === policy.address &&
-        (!previous.height || previous.height <= head.finalized)) return previous;
+    if (previous?.domain === policy.domain && previous.rid === policy.address) {
+        if (previous.height && (previous.height > head.finalized || head.distribution.issued < 1))
+            return { text: "Сеть ещё не подтвердила ранее проверенный блок выдачи.", wait: true };
+        return previous;
+    }
     if (manual && !manual.sent) {
         const balance = await chain.balance(policy.address);
         if (!current() || session.locked) return null;
         const offer = registrationOffer(head, balance, policy);
         if (!offer?.request) return offer || ineligible;
     }
-    let receipt;
-    try {
-        receipt = await submit(chain, session, head, policy, manual);
-    } catch (e) {
-        if (!current() || session.locked) return null;
-        if (e?.status === 409 && ["full", "ineligible"].includes(e.body?.status)) {
-            return session.grant33 = { ...(e.body.status === "full" ? full : ineligible),
-                rid: policy.address, domain: policy.domain };
+    let locator = locators.get(session);
+    if (locator && !same(locator, chain, policy)) return inactive;
+    if (!locator) {
+        let receipt;
+        try {
+            receipt = await submit(chain, session, head, policy, manual);
+        } catch (e) {
+            if (!current() || session.locked) return null;
+            if (e?.status === 409 && ["full", "ineligible"].includes(e.body?.status)) {
+                return session.grant33 = { ...(e.body.status === "full" ? full : ineligible),
+                    rid: policy.address, domain: policy.domain };
+            }
+            return unavailable("Не удалось отправить заявку", e);
         }
-        return unavailable("Не удалось отправить заявку", e);
+        if (!current() || session.locked) return null;
+        if (receipt?.status === "pending") return pending;
+        if (receipt?.status !== "confirmed" || receipt.micro !== micro ||
+            !Number.isSafeInteger(receipt.height) || receipt.height < 1)
+            return { text: "Сеть не подтвердила параметры выдачи.", retry: true };
+        locator = locators.get(session) ?? { chain, rid: policy.address, domain: policy.domain, height: receipt.height };
+        if (!same(locator, chain, policy)) return inactive;
+        locators.set(session, locator);
     }
-    if (!current() || session.locked) return null;
-    if (receipt?.status === "pending") return pending;
-    if (receipt?.status !== "confirmed" || receipt.micro !== micro ||
-        !Number.isSafeInteger(receipt.height) || receipt.height < 1)
-        return { text: "Сеть не подтвердила параметры выдачи.", retry: true };
-    if (receipt.height > head.finalized || head.distribution.issued < 1) return pending;
-    let proof;
-    try { proof = await chain.registrationProof33(receipt.height); }
-    catch (e) { return unavailable("Не удалось получить подтверждение выдачи", e); }
-    if (!current() || session.locked) return null;
-    const result = verifyRegistration33(proof, { domain: policy.domain,
-        chain: import.meta.env?.VITE_BOUND_PAYMENT_CHAIN_ID, rid: policy.address, height: receipt.height });
-    if (!result.verified)
-        return { text: "Нельзя подтвердить подписи выдачи. Повторим проверку.", wait: true, retry: true };
-    return session.grant33 = { text: "Подписи проверены. Выдача 100 тестовых LGN в блоке " + receipt.height + ".",
-        rid: policy.address, domain: policy.domain, height: receipt.height };
+    const valid = () => current() && !session.locked && locators.get(session) === locator;
+    const completed = () => current() && !session.locked && session.grant33?.rid === policy.address &&
+            session.grant33.domain === policy.domain ? session.grant33 : null;
+    const waiting = { wait: true, retry: true, proofOnly: true };
+    if (locator.height > head.finalized || head.distribution.issued < 1)
+        return { ...waiting, text: "Ждём подтверждения блока выдачи." };
+    let grant;
+    try {
+        grant = await grantAtHeight38(chain, policy, locator.height, valid);
+    } catch (e) {
+        if (!valid()) return completed();
+        const failure = unavailable("Не удалось получить подтверждение выдачи", e);
+        return { ...failure, proofOnly: true };
+    }
+    if (!valid()) return completed();
+    if (!grant)
+        return { ...waiting, text: "Нельзя подтвердить подписи выдачи. Повторим проверку." };
+    session.grant33 = grant;
+    locators.delete(session);
+    return grant;
 }

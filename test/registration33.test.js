@@ -1,8 +1,8 @@
-import { it, expect, vi } from "vitest";
+import { it, expect, vi, beforeEach, afterEach } from "vitest";
 import { keygen as ed } from "../src/crypto/ed25519.js";
 import { keygen as pq } from "../src/crypto/ml_dsa.js";
 import { committedPaymentRid } from "../src/tx.js";
-import { registrationOffer, registerNewAccount } from "../src/registration33.js";
+import { registrationOffer, registerNewAccount, grantAtHeight38, retryLocator38 } from "../src/registration33.js";
 
 // Synthetic in-memory account and injected RPC only.
 const a = ed(), b = pq();
@@ -20,11 +20,14 @@ const head = issued => ({
     distribution: { campaign: "LOGOS-D-33", micro: 100000000, limit: 500, issued },
 });
 const rpc = () => ({
+    paymentNetworkDomain: domain,
     balance: vi.fn().mockResolvedValue(empty),
     register33: vi.fn().mockResolvedValue({ status: "pending" }),
     registrationProof33: vi.fn().mockResolvedValue({}),
 });
 const current = () => true;
+beforeEach(() => vi.stubEnv("VITE_BOUND_PAYMENT_DOMAIN", domain));
+afterEach(() => vi.unstubAllEnvs());
 const auto = () => ({ autoGrant33: true, secrets: keys });
 const manual = () => ({ requestGrant33: { rid, domain }, secrets: keys });
 
@@ -99,4 +102,50 @@ it("keeps gateway errors safe, permits a retry and respects a final 409", async 
     expect((await step()).text).toBe("Все 500 выдач завершены.");
     expect((await step()).wait).toBeFalsy();
     expect(client.register33).toHaveBeenCalledTimes(2);
+});
+
+it("waits for the announced height and retries proof reads, never resubmitting a confirmed claim", async () => {
+    const client = rpc(), session = auto();
+    client.register33.mockResolvedValue({status:"confirmed",height:998,micro:100000000});
+    const step = n => registerNewAccount(client,session,head(n),policy,current);
+    expect((await step(0)).proofOnly).toBe(true);
+    client.registrationProof33.mockRejectedValueOnce({status:503});
+    expect((await step(1)).text).toContain("503");
+    expect((await step(1)).proofOnly).toBe(true);
+    expect(session.grant33).toBeUndefined();
+    expect(client.register33).toHaveBeenCalledTimes(1);
+    expect(client.registrationProof33).toHaveBeenCalledTimes(2);
+    retryLocator38(client,session,policy);
+    await step(1);
+    expect(client.register33).toHaveBeenCalledTimes(2);
+});
+it("never marks a location as a grant after a lock or cross-session switch",async () => {
+    const client=rpc(), session=manual();
+    client.register33.mockResolvedValue({status:"confirmed",height:998,micro:100000000});
+    client.registrationProof33.mockImplementationOnce(async () => {session.locked=true;return {};});
+    expect(await registerNewAccount(client,session,head(1),policy,current)).toBeNull();
+    expect(session.grant33).toBeUndefined();
+    session.locked=false;
+    const changed=rpc();
+    await registerNewAccount(changed,session,head(1),policy,current);
+    expect(changed.register33).not.toHaveBeenCalled();
+    expect(changed.registrationProof33).not.toHaveBeenCalled();
+});
+it("restored receipts use only a pinned, positive public height",async()=>{
+    const client = rpc();
+    for (const height of [0,1.5,-1,"5",NaN]) expect(await grantAtHeight38(client,policy,height,current)).toBeNull();
+    expect(await grantAtHeight38(client,{...policy,domain:"45".repeat(32)},1,current)).toBeNull();
+    expect(await grantAtHeight38(client,policy,1,()=>false)).toBeNull();
+    expect(client.registrationProof33).not.toHaveBeenCalled();
+    expect(await grantAtHeight38(client,policy,1,current)).toBeNull();
+    expect(client.registrationProof33).toHaveBeenCalledWith(1);
+    expect(client.register33).not.toHaveBeenCalled();
+    expect(client.balance).not.toHaveBeenCalled();
+});
+it("keeps a verified grant if the current reported head is behind it",async()=>{
+    const session=auto(), client=rpc();
+    session.grant33={height:1001,domain,rid};
+    expect((await registerNewAccount(client,session,head(1),policy,current)).wait).toBe(true);
+    expect(client.register33).not.toHaveBeenCalled();
+    expect(session.grant33.height).toBe(1001);
 });

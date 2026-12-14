@@ -33,12 +33,23 @@ function wire(text, max) {
     check(encode(v) === text);
     return v;
 }
-function dual(message, ed, pq, classical, postQuantum) {
-    const point = ed25519.ExtendedPoint;
-    for (const encoded of [ed, classical.subarray(0, 32)]) {
-        const p = point.fromHex(encoded, false);
-        check(!p.isSmallOrder() && p.isTorsionFree());
+// A point's subgroup is a property of its complete encoding. Remember
+// only committee public keys, never signature decisions or account keys.
+// Each R, verification equation and ML-DSA signature is checked on every use.
+const committeePoints = new Set();
+function checkPoint(encoded, committee) {
+    const key = committee ? bytesToHex(encoded) : null;
+    if (committee && committeePoints.has(key)) return;
+    const p = ed25519.ExtendedPoint.fromHex(encoded, false);
+    check(!p.isSmallOrder() && p.isTorsionFree());
+    if (committee) {
+        if (committeePoints.size >= 8) committeePoints.clear();
+        committeePoints.add(key);
     }
+}
+function dual(message, ed, pq, classical, postQuantum, committee = false) {
+    checkPoint(ed, committee);
+    checkPoint(classical.subarray(0, 32), false);
     check(ed25519.verify(classical, message, ed, { zip215: false }));
     check(verifyPq(postQuantum, message, pq));
 }
@@ -91,6 +102,11 @@ function verify(record, expected, registration = false) {
     check((registration ? record.txid === undefined : record.txid === txid) && record.height === height);
     const { format, genesis, value, votes } = record.proof;
     check(format === (registration ? "registration33-v1" : "round21-v1") && Array.isArray(votes) && votes.length >= 3 && votes.length <= 4);
+    if (registration) {
+        const fields = (item, names) => Object.keys(item).sort().join() === names;
+        check(fields(record, "height,proof") && fields(record.proof, "format,genesis,value,votes"));
+        for (const vote of votes) check(fields(vote, "round,sig,step,value,voter") && fields(vote.sig, "ed,ml"));
+    }
     const profile = wire(genesis, 192 * 1024);
     check(bytesToHex(hash(genesis)) === domain && Array.isArray(profile) && profile.length === 10);
     const [tag, rule, allocation, members, feed, payer, online, count, batch, target] = profile;
@@ -153,7 +169,7 @@ function verify(record, expected, registration = false) {
         seen.add(v.voter);
         const { classical, pq } = committee[v.voter];
         const message = utf8.encode(encode([context, round, "Precommit", digest, v.voter]));
-        dual(message, classical, pq, bytes(v.sig.ed, 64), bytes(v.sig.ml, PQ_SIG_BYTES));
+        dual(message, classical, pq, bytes(v.sig.ed, 64), bytes(v.sig.ml, PQ_SIG_BYTES), true);
     }
     if (registration) return { verified: true, height, rid: expected.rid, micro,
         round, block: b.block_hash, voters: [...seen] };

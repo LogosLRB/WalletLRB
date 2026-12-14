@@ -162,3 +162,16 @@ it("D does not interpret an empty observed interval as a confirmed payment",asyn
     await expect(f.get()).rejects.toThrow();
     expect(f.calls.every(([name])=>name==="head")).toBe(true);
 });
+
+it("warm committee points never replace either signature or pin check", () => {
+    expect(verifyFinality(record,expected).verified).toBe(true);
+    for(const field of ["ed","ml"]) {
+        for(let i=0;i<4;i++) {
+            const changed=structuredClone(record);
+            changed.proof.votes[i].sig[field][0]^=1;
+            expect(verifyFinality(changed,expected).verified).toBe(false);
+            expect(verifyFinality(record,expected).verified).toBe(true);
+        }
+    }
+    expect(verifyFinality(record,{...expected,domain:"00".repeat(32)}).verified).toBe(false);
+});
