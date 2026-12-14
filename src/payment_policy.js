@@ -98,3 +98,45 @@ export function paymentOutcomeUnknown(error) {
     const code = error?.status;
     return !Number.isInteger(code) || code < 400 || code === 408 || code >= 500;
 }
+
+// Only local copy for known issue codes. A response may contain addresses,
+// a proposed network domain or arbitrary text. None belongs in a notice.
+const issueHints = {
+    from_address: "Проверьте полный адрес отправителя lrbpq2_.",
+    to_address: "Сверьте с получателем полный адрес lrbpq2_.",
+    address_checksum: "Проверьте контрольную сумму адресов lrbpq2_.",
+    same_address: "Адреса отправителя и получателя должны различаться.",
+    amount: "Укажите положительную сумму в LGN с точностью до 6 знаков после запятой. В запросе сумма передаётся целым числом микроединиц.",
+    nonce: "Проверьте историю и обновите счёт. Кошелёк определяет номер перевода (nonce) по данным счёта.",
+    fee: "Проверьте стандартную комиссию сети. В запросе комиссия передаётся целым числом микроединиц.",
+    payload: "Проверьте дополнительные данные перевода (payload).",
+    stealth_meta: "Проверьте формат дополнительных данных stealth_meta.",
+    format: "Проверьте формат запроса и версию кошелька.",
+};
+
+// Testnet D only, after dispatch. A refusal never supplies a replacement
+// domain or transaction ID. An uncertain reply allows only receipt reads.
+export function paymentFailure(error, once) {
+    const body = error?.body;
+    if (error?.status === 409) {
+        return { check: null, message: body?.error === "wrong_network"
+            ? "Перевод отклонён (409). Идентификатор сети не совпадает. Проверьте, что кошелёк подключён к нужной тестовой сети."
+            : "Перевод отклонён из-за конфликта (409). Проверьте историю переводов и обновите счёт." };
+    }
+    if (error?.status === 422) {
+        const issues = body?.error === "invalid_payment" && body.ok === false &&
+            body.txid === null && Array.isArray(body.issues) ? body.issues : [];
+        const hints = Object.entries(issueHints).filter(([code]) => issues.includes(code)).map(([, text]) => text);
+        return { check: null, message: "Перевод отклонён (422). " +
+            (hints.join(" ") || "Точная причина неизвестна. Сверьте данные перевода и версию кошелька.") };
+    }
+    if (once) {
+        return { check: "blocks", message: "Нет подтверждения приёма. Идёт проверка по блокам. Не повторяйте перевод." };
+    }
+    if (paymentOutcomeUnknown(error)) {
+        return { check: "txid", message: error?.wrongId
+            ? "Идентификатор ответа не совпал. Проверяем локальный TXID. Не повторяйте перевод."
+            : "Нет подтверждения приёма. Идёт проверка по TXID. Не повторяйте перевод." };
+    }
+    return { check: null, message: "Перевод отклонён. Проверьте историю переводов и обновите счёт." };
+}

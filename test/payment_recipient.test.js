@@ -1,5 +1,6 @@
-import { paymentOutcomeUnknown } from "../src/payment_policy.js";
-import { describe, expect, it } from "vitest";
+import { paymentFailure, paymentOutcomeUnknown } from "../src/payment_policy.js";
+import { ChainClient, RpcHttpError } from "../src/rpc.js";
+import { describe, expect, it, vi } from "vitest";
 import bs58 from "bs58";
 import { ed25519 } from "@noble/curves/ed25519";
 import { checkedRecipient, paymentAddress, paymentAddressCode } from "../src/payment_recipient.js";
@@ -82,5 +83,68 @@ describe("ordinary payment dispatch", () => {
     it("keeps explicit refusals separate from missing acknowledgements", () => {
         for (const err of [{status:422},{status:409},{status:429},{refused:true}])
             expect(paymentOutcomeUnknown(err)).toBe(false);
+    });
+});
+
+describe.each([false, true])("Testnet D payment failure, once=%s", (once) => {
+    const invalid = { ok: false, txid: null, error: "invalid_payment", info: "invalid_payment" };
+    const note = (status, body) => paymentFailure(new RpcHttpError(status, body), once);
+
+    it("keeps wrong_network distinct from other conflicts without quoting the server", () => {
+        const body = { error: "wrong_network", network_domain: "UNTRUSTED", info: "UNTRUSTED" };
+        const wrong = note(409, body);
+        expect(wrong.check).toBeNull();
+        expect(wrong.message).toMatch(/409.*сети/);
+        expect(wrong.message).not.toContain("UNTRUSTED");
+        const other = note(409, { error: "UNTRUSTED", info: "wrong_network" });
+        expect(other.check).toBeNull();
+        expect(other.message).toContain("конфликт");
+        expect(other.message).not.toMatch(/сети|UNTRUSTED/);
+    });
+
+    it("never guesses the offending field from empty, malformed or unrelated refusals", async () => {
+        const transport = vi.fn(async () => new Response(null, { status: 422 }));
+        vi.stubGlobal("fetch", transport);
+        try {
+            const rpc = new ChainClient("https://offline.invalid/api");
+            const failure = await rpc.submitTxFull({}).catch(e => paymentFailure(e, once));
+            expect(transport).toHaveBeenCalledTimes(1);
+            expect(transport.mock.calls[0][1].method).toBe("POST");
+            expect(failure.check).toBeNull();
+            expect(failure.message).toMatch(/422.*неизвестна/);
+            for (const body of ["nonce", { issues: ["amount"] }, { ...invalid, issues: "fee" },
+                { ...invalid, issues: ["UNTRUSTED", { amount: 1 }] }, { ...invalid, ok: true, issues: ["nonce"] }]) {
+                expect(note(422, body)).toEqual(failure);
+            }
+        } finally {
+            vi.unstubAllGlobals();
+        }
+    });
+
+    it("renders only recognized fields and keeps zero wire fee valid", () => {
+        const known = {
+            from_address: "отправителя lrbpq2_", to_address: "получателем полный адрес lrbpq2_",
+            address_checksum: "контрольную сумму", same_address: "различаться",
+            amount: "целым числом микроединиц", nonce: "nonce", fee: "комиссию",
+            payload: "payload", stealth_meta: "stealth_meta", format: "формат запроса",
+        };
+        for (const [code, hint] of Object.entries(known)) {
+            const failure = note(422, { ...invalid, issues: [code, code, "UNTRUSTED"], from: "UNTRUSTED" });
+            expect(failure.check).toBeNull();
+            expect(failure.message.split(hint)).toHaveLength(2);
+            expect(failure.message).not.toContain("UNTRUSTED");
+            if (code === "fee") expect(failure.message).not.toMatch(/положительн|больше нуля/);
+        }
+        const message = note(422, { ...invalid, issues: ["amount", "nonce"] }).message;
+        expect(message).toMatch(/микроединиц.*nonce/);
+        expect(message).not.toMatch(/комисси|lrbpq2_/);
+    });
+
+    it("continues receipt reads on ambiguous outcomes without changing the lookup mode", () => {
+        for (const error of [{ status: 503 }, { status: 408 }, { kind: "network" }, { wrongId: true }]) {
+            const failure = paymentFailure(error, once);
+            expect(failure.check).toBe(once ? "blocks" : "txid");
+            expect(failure.message).toContain("Не повторяйте");
+        }
     });
 });

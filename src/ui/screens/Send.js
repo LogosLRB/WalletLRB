@@ -28,7 +28,7 @@ import { sendStealthValue, RecipientNotRegisteredError } from "../../stealth_sen
 import { confirmedByHeight35 } from "../../height_receipt35.js";
 import { checkReleaseReceipt } from "../../round_finality.js";
 import { computeTxId } from "../../canonical.js";
-import { protectedAccount, signPinnedPayment, paymentReceipt, paymentOutcomeUnknown } from "../../payment_policy.js";
+import { protectedAccount, signPinnedPayment, paymentReceipt, paymentFailure } from "../../payment_policy.js";
 import { committedAddressPrefix, hybridPaymentRid, signLgnTransferV559 } from "../../tx.js";
 import { FEE_TIERS, DEFAULT_FEE_TIER, feeForTier, transferDebit, transferableBalance, deferredFeeFromRefusal } from "../../fees.js";
 import {
@@ -348,19 +348,21 @@ export function Send({ single = null, initialRecipient = "" } = {}) {
             setContactAddress("");
             setAmountLgn("");
         } catch (e) {
-            // The ledger may already have accepted the signed envelope. Only
-            // read the locally calculated ID, never submit the transfer again.
-            if (submitted && (once || paymentOutcomeUnknown(e)) && mounted.current &&
-                getAppState().session === app.session && getAppState().chain === app.chain) {
-                setTicket(once ? submitted : { ...submitted, uncertain: true });
-                if (!once) {
+            if (!mounted.current || getAppState().session !== app.session || getAppState().chain !== app.chain) return;
+            if (submitted) {
+                const { check, message } = paymentFailure(e, once);
+                if (check === "blocks") setTicket(submitted);
+                if (check === "txid") {
+                    setTicket({ ...submitted, uncertain: true });
                     setRecipient("");
                     setContactAddress("");
                     setAmountLgn("");
                 }
-                setErr(once ? "Нет подтверждения приёма. Идёт проверка по блокам. Не повторяйте перевод." :
-                    e?.wrongId ? "Идентификатор ответа не совпал. Проверяем локальный TXID. Не повторяйте перевод." :
-                        "Нет подтверждения приёма. Идёт проверка по TXID. Не повторяйте перевод.");
+                setErr(message);
+                return;
+            }
+            if (testnet21 && ["http", "network", "parse"].includes(e?.kind)) {
+                setErr("Не удалось проверить сеть или счёт. Перевод не отправлен.");
                 return;
             }
             const offer = testnet21 ? null : deferredFeeFromRefusal(e?.body);
