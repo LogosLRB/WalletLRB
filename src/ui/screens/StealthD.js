@@ -3,7 +3,7 @@ import { useState, useEffect, useRef } from "preact/hooks";
 import { html } from "../htm.js";
 import { Button, Card, CopyPill, Notice, formatLgn } from "../components.js";
 import { getAppState, setAppState, useAppState } from "../state.js";
-import { protectedAccount } from "../../payment_policy.js";
+import { liveHead37, localStealth37 } from "../../local_stealth37.js";
 import { address27, dispose27, reserve27, invite27, inviteCode27, seal27, open27, scan27, matchReceipt28 } from "../../stealth27.js";
 import { Send } from "./Send.js";
 
@@ -54,14 +54,18 @@ export function StealthD() {
         setQuestion(""); setResponse(""); setOffer(""); setSealed(""); setIndex(""); setCursor("");
         fail(""); update(""); running.current = false; lock(false);
         if (chain && session) (async () => {
-            const head = await chain.head();
+            if (session.stealthOnly35) {
+                const pins = localStealth37(chain, session.secrets);
+                if (!valid()) return;
+                setFrom(""); setTo("");
+                ready({ session, chain, ...pins, local:true });
+                return;
+            }
+            const head = await liveHead37(chain, session, valid);
             if (!valid()) return;
-            const policy = protectedAccount(head, chain.paymentNetworkDomain, session.secrets);
-            if (!policy.address || head.chain_id !== import.meta.env.VITE_BOUND_PAYMENT_CHAIN_ID ||
-                !head.synthetic_only || head.threshold !== 3) throw Error();
             setAppState({ head });
             setFrom(String(Math.max(1, head.finalized - 49))); setTo(String(head.finalized));
-            ready({ session, chain, chainId: head.chain_id, domain: policy.domain });
+            ready({ session, chain, chainId:head.chain_id, domain:chain.paymentNetworkDomain });
         })().catch(() => { if (valid()) fail("Не удалось подтвердить профиль Testnet. Вернитесь на главный экран и повторите."); });
         return () => { alive.current = false; discard(); };
     }, [session, chain]);
@@ -133,14 +137,28 @@ export function StealthD() {
             } catch { throw Error("Квитанция не прошла проверку. Проверьте сеть, файл и диапазон номеров."); }
         })();
     };
+    const openAccount = run(async () => {
+        if (!ticket) return;
+        const head = await liveHead37(chain, session, valid);
+        if (!valid()) return;
+        setAppState({ head });
+        setSpend(ticket);
+    });
     const search = run(async () => {
         setScan(null);
         const pin = import.meta.env.VITE_LOGOS_SEAT25_PIN, at = import.meta.env.VITE_LOGOS_SEAT25_ACTIVATION;
         const seat = pin === undefined && at === undefined ? null : { pin, activation:Number(at) };
-        const range = { first:integer(first), last:integer(last), from:integer(from), to:integer(to) };
-        const head = await chain.head();
+        const range = { first:integer(first), last:integer(last) };
+        const latest = net.local && !from && !to;
+        if (!latest) { range.from = integer(from); range.to = integer(to); }
+        const head = await liveHead37(chain, session, valid);
         if (!valid()) return;
-        if (!protectedAccount(head, domain, session.secrets).address || range.to > head.finalized ||
+        if (latest) {
+            range.from = Math.max(1, head.finalized - 49);
+            range.to = head.finalized;
+            setFrom(String(range.from)); setTo(String(range.to));
+        }
+        if (range.to > head.finalized ||
             range.last < range.first || range.to < range.from || range.last-range.first >= 64 ||
             range.to-range.from >= 500) throw Error("Выберите до 64 номеров и до 500 финализированных блоков.");
         try {
@@ -154,7 +172,7 @@ export function StealthD() {
     const warn = html`<${Notice} kind="warn">Опытный режим · только тестовые LGN. Видны отправитель,
         разовый адрес, сумма, время и последующие расходы. Запросы к серверу могут связать адреса.
         Сверьте полный адрес с получателем по независимому каналу. Не используйте его повторно.<//>`;
-    if (pay && session.stealthOnly35) return html`<div class="screen">${warn}
+    if (pay && net.local) return html`<div class="screen">${warn}
         <${Card} title="Разовый адрес проверен">
             <code class="rid-full">${pay}</code>
             <${CopyPill} text=${pay} label="Скопировать адрес" />
@@ -169,6 +187,9 @@ export function StealthD() {
     </div>`;
     return html`<div class="screen">
         <${Card} title="Разовый адрес">${warn}
+            ${net.local && html`<p>Локальный режим. Выдача и восстановление адреса, обмен реквизитами
+                и проверка файла проходят без запросов к API. Поиск по сети, открытие счёта для отправки
+                и переход на основной счёт требуют подключения. Переводы в блокчейне публичны.</p>`}
             ${error && html`<${Notice} kind="error">${error}<//>`}
             <p>Получатель создаёт адрес. Для зашифрованного обмена отправитель сначала создаёт запрос ниже.
             Сверьте код запроса отдельно. Передавайте длинные сообщения целиком.</p>
@@ -183,7 +204,7 @@ export function StealthD() {
                 ${response ? message("Зашифрованный ответ",response,null,false) :
                     html`<${CopyPill} text=${ticket.address} label="Скопировать адрес" />`}
                 <p>При открытии счёта сервер увидит запрос баланса этого адреса.</p>
-                <${Button} disabled=${busy} kind="secondary" onClick=${()=>setSpend(ticket)}>Открыть счёт и отправить LGN<//>`}
+                <${Button} disabled=${busy} kind="secondary" onClick=${openAccount}>Открыть счёт и отправить LGN<//>`}
         <//>
         <${Card} title="Отправителю">
             <p>Запрос хранится в этой вкладке до 15 минут. Не закрывайте экран до получения ответа.</p>
@@ -213,7 +234,8 @@ export function StealthD() {
                 ${receipt.match===null ? "Квитанция действительна. Совпадений нет" : "Подтверждён перевод на разовый адрес № "+receipt.match}
                 · номера ${receipt.first}–${receipt.last} · блок ${receipt.height} · ${formatLgn(receipt.amount)}
                 <code class="rid-full">${receipt.txid}</code></p>`}
-            <p>Для поиска по сети укажите диапазон блоков.</p>
+            <p>Для поиска по сети укажите диапазон блоков.
+                ${net.local && "Если оба поля пусты, проверим последние 50 финализированных блоков."}</p>
             ${input("От блока", from, setFrom, busy)}
             ${input("До блока", to, setTo, busy)}
             <${Button} disabled=${busy} onClick=${search}>Проверить входящие<//>
