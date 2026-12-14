@@ -8,6 +8,7 @@
 import { readFileSync, writeFileSync, readdirSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { join } from "node:path";
+import { WALLET_RELEASE } from "../src/release.js";
 
 const DIST = "dist";
 
@@ -42,11 +43,11 @@ for (const asset of assets) {
     let modified = false;
     html = html.replace(scriptRe, (m, tagStart, rest) => {
         modified = true;
-        return `${tagStart} integrity="${hash}" crossorigin="anonymous"${rest}>`;
+        return `${tagStart.replace(/\s+crossorigin(?=\s)/g, "")} integrity="${hash}" crossorigin="anonymous"${rest}>`;
     });
     html = html.replace(linkRe, (m, tagStart, rest) => {
         modified = true;
-        return `${tagStart} integrity="${hash}" crossorigin="anonymous"${rest}>`;
+        return `${tagStart.replace(/\s+crossorigin(?=\s)/g, "")} integrity="${hash}" crossorigin="anonymous"${rest}>`;
     });
 
     if (modified) {
@@ -57,5 +58,15 @@ for (const asset of assets) {
     }
 }
 
+// Keep the app and style URLs distinct from older cached, unversioned assets.
+// The hash covers the unchanged resource bytes, never the URL.
+if (count !== assets.length || !assets.includes("app.js")) {
+    throw new Error("Missing wallet integrity attributes");
+}
+for (const name of assets) {
+    if (!html.includes(`"./${name}"`)) throw new Error("Unexpected asset path");
+    html = html.replaceAll(`"./${name}"`, `"./${name}?v=${WALLET_RELEASE}"`);
+}
+html = html.replace("</head>", `<meta name="logos-wallet-version" content="${WALLET_RELEASE}" />\n    </head>`);
 writeFileSync(indexPath, html);
 console.log(`SRI injected for ${count} asset(s) into ${indexPath}`);

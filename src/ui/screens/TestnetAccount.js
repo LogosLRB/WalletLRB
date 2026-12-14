@@ -1,3 +1,4 @@
+import { WalletUpdate } from "../WalletUpdate.js";
 import { setRoute } from "../router.js";
 import { useEffect, useState } from "preact/hooks";
 import { html } from "../htm.js";
@@ -114,6 +115,7 @@ export function TestnetAccount({ receive }) {
         reload();
     }
     return html`<div class="screen">
+        <${WalletUpdate} canOpen=${!!data && !progress && !data.grant?.wait} />
         <${Card} kind="hero" title=${receive ? "Получить тестовые LGN" : "Тестовые LGN · lrbpq2"}>
             <p>Новая Testnet LRB21. Старая история и балансы в неё не переносятся.
                Используйте отдельный тестовый кошелёк.</p>

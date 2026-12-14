@@ -4,6 +4,8 @@
 
 import { useEffect, useRef, useState } from "preact/hooks";
 
+import { WALLET_RELEASE } from "../release.js";
+
 import { html } from "./htm.js";
 
 /**
@@ -219,7 +221,9 @@ export function Topbar(props) {
         <div class="topbar-brand">
             <${BrandGlyph} />
             <div class="topbar-title">
-                <span class="topbar-title-main">LOGOS Wallet</span>
+                <span class="topbar-title-main">LOGOS Wallet
+                    ${import.meta.env?.VITE_LOGOS_TESTNET21 === "1" && html`<small class="wallet-release">${WALLET_RELEASE}</small>`}
+                </span>
                 <span class="topbar-title-sub">Resonance Blockchain</span>
             </div>
         </div>

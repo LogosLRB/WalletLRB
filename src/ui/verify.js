@@ -27,7 +27,7 @@
 // queue would be a sharper foot-gun (a confirmation arriving for a
 // stale action 30 s after the user moved on).
 
-import { useEffect, useState } from "preact/hooks";
+import { useLayoutEffect, useRef, useState } from "preact/hooks";
 
 import { html } from "./htm.js";
 import { Button, KvRow, Notice } from "./components.js";
@@ -86,19 +86,44 @@ function reject() {
 
 export function VerifyHost() {
     const [req, setReq] = useState(currentRequest?.req ?? null);
-    useEffect(() => {
+    const card = useRef(null);
+    useLayoutEffect(() => {
         const fn = (state) => setReq(state?.req ?? null);
         subs.add(fn);
+        window.addEventListener("hashchange", reject);
+        window.addEventListener("pagehide", reject);
         return () => {
             subs.delete(fn);
+            window.removeEventListener("hashchange", reject);
+            window.removeEventListener("pagehide", reject);
+            // Locking the wallet must also retire an open confirmation.
+            reject();
         };
     }, []);
-    useEffect(() => {
-        if (!req) return;
-        if (typeof document === "undefined") return;
-        const onKey = (e) => { if (e.key === "Escape") reject(); };
+    useLayoutEffect(() => {
+        if (!req || !card.current) return;
+        const previous = document.activeElement;
+        const dialog = card.current;
+        dialog.scrollTop = 0;
+        dialog.focus({ preventScroll: true });
+        const onKey = (event) => {
+            if (event.key === "Escape") reject();
+            if (event.key !== "Tab") return;
+            // Keep keyboard navigation inside the review. Opening it does
+            // not place focus on the payment action.
+            const controls = dialog.querySelectorAll("button:not(:disabled)");
+            const first = controls[0], last = controls[controls.length - 1];
+            if (first && (document.activeElement === dialog ||
+                (event.shiftKey ? document.activeElement === first : document.activeElement === last))) {
+                event.preventDefault();
+                (event.shiftKey ? last : first).focus();
+            }
+        };
         document.addEventListener("keydown", onKey);
-        return () => document.removeEventListener("keydown", onKey);
+        return () => {
+            document.removeEventListener("keydown", onKey);
+            if (previous?.isConnected) previous.focus({ preventScroll: true });
+        };
     }, [req]);
 
     if (!req) return null;
@@ -112,7 +137,7 @@ export function VerifyHost() {
     const note = req.note ?? null;
     const noteKind = req.noteKind ?? "warn";
     return html`<div class="modal-overlay" onClick=${reject}>
-        <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="verify-title" onClick=${(e) => e.stopPropagation()}>
+        <div class="modal-card" ref=${card} tabindex="-1" role="dialog" aria-modal="true" aria-labelledby="verify-title" onClick=${(e) => e.stopPropagation()}>
             <h2 class="modal-title" id="verify-title">${kind}</h2>
             ${chainId ? html`<p class="muted small">Chain: ${chainId}</p>` : null}
             <div class="modal-fields">

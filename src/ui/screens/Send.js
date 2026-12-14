@@ -41,6 +41,7 @@ import {
     formatLgn,
     shortRid,
 } from "../components.js";
+import { WalletUpdate } from "../WalletUpdate.js";
 import { confirmAction } from "../verify.js";
 import { checkedRecipient, paymentAddress, paymentAddressCode } from "../../payment_recipient.js";
 
@@ -234,6 +235,10 @@ export function Send({ single = null, initialRecipient = "" } = {}) {
             setErr("В LRB21 доступны только переводы между адресами lrbpq2.");
             return;
         }
+        if (testnet21 && recipientTrim === fromRid) {
+            setErr("Адрес получателя должен отличаться от адреса отправителя.");
+            return;
+        }
         const amount = parseLgnInput(amountLgn);
         if (amount == null || amount <= 0n) {
             setErr("Ошибка: сумма должна быть положительным числом (макс 6 знаков после точки).");
@@ -267,14 +272,14 @@ export function Send({ single = null, initialRecipient = "" } = {}) {
             const ok = await confirmAction({
                 kind: "Подтвердите перевод",
                 fields: [
-                    ...(committed ? [{ label: "Идентификатор сети", value: account.domain, mono: true }] : []),
-                    { label: "Отправитель", value: fromRid, mono: true },
                     { label: "Получатель", value: recipientTrim, mono: true },
                     { label: "Контакт", value: checked.contact?.label ?? "Адрес без проверенного контакта" },
                     { label: "Код сверки адреса", value: checked.code, mono: true },
                     { label: "Сумма", value: formatLgn(amount) },
+                    { label: "Комиссия", value: testnet21 ? formatLgn(feeMicro) : `${formatLgn(feeMicro)} · ${feeTier}` },
                     { label: "Всего к списанию", value: formatLgn(debit.total) },
-                    { label: "Комиссия", value: `${formatLgn(feeMicro)} · ${feeTier}` },
+                    { label: "Отправитель", value: fromRid, mono: true },
+                    ...(committed ? [{ label: "Идентификатор сети", value: account.domain, mono: true }] : []),
                 ],
                 note: once ? "В блоке будут видны оба адреса, сумма и время. Сверьте полный адрес. Узел получит запрос баланса отправителя." :
                     "Сверьте полный адрес с получателем. В блоке будут видны оба адреса, сумма и время.",
@@ -437,7 +442,7 @@ export function Send({ single = null, initialRecipient = "" } = {}) {
 
         <${Card}>
             ${single && html`<p>Списание с разового адреса № ${single.index}</p><code class="rid-full">${fromRid}</code>`}
-            <label class="field">
+            ${!testnet21 && html`<label class="field">
                 <span class="field-label">Счёт списания</span>
                 <select class="field-input" value=${addressMode} disabled=${busy || once} onChange=${e => {
                     setAddressMode(e.target.value); setStealth(false); setDeferredOffer(null);
@@ -447,7 +452,7 @@ export function Send({ single = null, initialRecipient = "" } = {}) {
                     <option value="hybrid" disabled=${testnet21 || !enabled || !keys?.mlDsaSk || !keys?.mlDsaPk}>Предыдущий lrbpq1</option>
                     <option value="legacy" disabled=${testnet21}>Классический RID · прежний счёт</option>
                 </select>
-            </label>
+            </label>`}
             ${addressMode === "committed" && account.error && html`<${Notice} kind="warn">${account.error}<//>`}
             ${addressMode !== "committed" && html`<${Notice} kind="warn">
                 Прежний счёт раскрывает открытый ключ. Для этого режима нет привязки подписи к сети.
@@ -489,12 +494,13 @@ export function Send({ single = null, initialRecipient = "" } = {}) {
                 spellcheck=${false}
             />
 
-            ${!once && !contact && paymentAddress(recipient) && html`<div>
+            ${!once && !contact && paymentAddress(recipient) && html`<details class="payment-contact">
+                <summary>Сохранить контакт</summary>
                 <${Field} label="Имя нового платёжного контакта" value=${contactLabel}
                     onInput=${setContactLabel} maxlength="80" disabled=${busy} />
                 <${Button} kind="secondary" disabled=${busy || !contactLabel.trim()}
                     onClick=${savePaymentContact}>Проверить и сохранить контакт<//>
-            </div>`}
+            </details>`}
 
             <${Field}
                 label="Сумма (LGN)"
@@ -506,7 +512,8 @@ export function Send({ single = null, initialRecipient = "" } = {}) {
                 autocomplete="off"
             />
 
-            <div class="fee-tier-picker">
+            ${testnet21 && once && html`<p>Комиссия ${formatLgn(networkFee)}</p>`}
+            ${!testnet21 && html`<div class="fee-tier-picker">
                 <span class="field-label">Скорость (комиссия)</span>
                 ${FEE_TIERS.filter(t => !testnet21 || t.id === DEFAULT_FEE_TIER).map((t) => html`<label class="fee-tier-opt${feeTier === t.id ? " is-active" : ""}">
                     <input
@@ -524,7 +531,7 @@ export function Send({ single = null, initialRecipient = "" } = {}) {
                         onChange=${() => setFeeTier("deferred")} />
                     <span>Отложенная очередь · ${formatLgn(deferredOffer.fee)}</span>
                 </label>`}
-            </div>
+            </div>`}
 
             ${!testnet21 && html`<label class="toggle-row">
                 <input
@@ -554,6 +561,7 @@ export function Send({ single = null, initialRecipient = "" } = {}) {
             </div>
         <//>
 
+        ${ordinaryD && html`<${WalletUpdate} />`}
         ${okTxid ? html`<${Card} title="Статус перевода" kind=${receipt?.state === (testnet21 ? "verified" : "finalized") ? "success" : undefined}>
             <p role="status">${label}</p>
             ${ticket.once && html`<p>Проверка по публичным блокам. Запрос по ID платежа не отправляется.</p>`}

@@ -1303,3 +1303,13 @@ body.theme-light .bottom-nav { background: rgba(255, 255, 255, 0.85); }
     letter-spacing: 0.05em;
 }
 .cmgr-fingerprint small { display: block; opacity: 0.6; margin-top: 0.2em; }
+
+.wallet-release {
+    color: var(--muted);
+    font-family: var(--font-mono);
+    font-size: .73rem;
+    white-space: nowrap;
+}
+.payment-contact { margin: 0 0 var(--sp-3); }
+.payment-contact > summary { cursor: pointer; color: var(--muted); font-size: .9rem; }
+.payment-contact[open] > summary { margin-bottom: var(--sp-2); }
