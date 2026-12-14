@@ -34,7 +34,7 @@ import {
     PasswordField,
 } from "../components.js";
 
-const PASSWORD_MIN = 8;
+import { passwordError } from "../../keystore/password.js";
 
 export function Onboarding() {
     const [step, setStep] = useState("checking");
@@ -282,8 +282,9 @@ function SetPassword(props) {
 
     async function submit() {
         if (busy) return;
-        if (pw.length < PASSWORD_MIN) {
-            setLocalErr(`Пароль должен быть не короче ${PASSWORD_MIN} символов.`);
+        const issue = passwordError(pw);
+        if (issue) {
+            setLocalErr(issue);
             return;
         }
         if (pw !== pw2) {
@@ -304,7 +305,7 @@ function SetPassword(props) {
             ${props.registration && html`<p>После входа кошелёк автоматически подпишет заявку на 100 тестовых LGN.
             Первые 500 новых адресов получают по одной выдаче. Адрес и открытые ключи регистрации будут публичными.
             Тестовые LGN не имеют денежной стоимости.</p>`}
-            <p class="muted">Пароль защищает кошелёк в этом профиле браузера. Выберите уникальный пароль.
+            <p class="muted">Пароль защищает кошелёк в этом профиле браузера. Выберите уникальный пароль длиной от 12 до 256 символов. Подойдёт фраза из нескольких слов с пробелами.
             Если вы его забудете, для восстановления понадобится seed-фраза.</p>
             <${PasswordField}
                 label="Пароль"

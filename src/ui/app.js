@@ -220,8 +220,11 @@ export function App() {
     let body;
     if (testnet21 && import.meta.env?.VITE_LOGOS_STEALTH27 === "1" && route === "/stealth") {
         body = html`<${StealthD} />`;
-    } else if (testnet21 && route !== "/send") {
-        body = html`<${TestnetAccount} receive=${route === "/receive"} />`;
+    } else if (testnet21) {
+        // Keep D's route set explicit so the production bundle omits other profiles.
+        body = route === "/send"
+            ? html`<${Send} />`
+            : html`<${TestnetAccount} receive=${route === "/receive"} />`;
     } else switch (route) {
         case "/dashboard":
             body = html`<${Dashboard} />`;

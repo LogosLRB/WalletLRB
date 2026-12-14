@@ -45,6 +45,28 @@ export async function insertRecord(db, record) {
     return tx(db, "readwrite", (store) => store.add(record));
 }
 
+// Keep KDF work outside the transaction. A second tab may have replaced
+// or deleted this record meanwhile. Never write into a stale or empty slot.
+export function upgradeRecord(db, expected, encrypted) {
+    return new Promise((resolve, reject) => {
+        let changed = false;
+        const t = db.transaction(STORE_NAME, "readwrite");
+        t.onabort = () => reject(t.error ?? new Error("keystore upgrade aborted"));
+        t.oncomplete = () => resolve(changed);
+        const store = t.objectStore(STORE_NAME);
+        const req = store.get(RECORD_ID);
+        req.onsuccess = () => {
+            const row = req.result;
+            if (!row || row.kdf_version !== 2 ||
+                ["id", "format_version", "kdf_salt", "aes_nonce", "ciphertext",
+                    "registration33", "created_at_unix"].some(k => row[k] !== expected[k])) return;
+            const { kdf_salt, aes_nonce, ciphertext } = encrypted;
+            store.put({ ...row, kdf_version: 3, kdf_salt, aes_nonce, ciphertext });
+            changed = true;
+        };
+    });
+}
+
 /** Insert / overwrite the keystore record. */
 export async function putRecord(db, record) {
     return tx(db, "readwrite", (store) => store.put(record));

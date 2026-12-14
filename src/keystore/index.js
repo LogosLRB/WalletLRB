@@ -66,8 +66,11 @@ import {
     getRecord,
     openDatabase,
     insertRecord,
+    upgradeRecord,
     recordExists,
 } from "./store.js";
+
+import { passwordError } from "./password.js";
 
 const KEYSTORE_AAD = new TextEncoder().encode("LOGOS:WALLET:KEYSTORE:V1");
 const SALT_BYTES = 32;
@@ -138,9 +141,8 @@ export async function destroy() {
  *   For restore flows it just echoes the input.
  */
 export async function create({ password, mnemonic, strengthBits, register33 = false } = {}) {
-    if (typeof password !== "string" || password.length === 0) {
-        throw new TypeError("create: password must be a non-empty string");
-    }
+    const issue = passwordError(password);
+    if (issue) throw new TypeError(issue);
     const db = await openDatabase();
     try {
         if (await recordExists(db)) {
@@ -160,25 +162,13 @@ export async function create({ password, mnemonic, strengthBits, register33 = fa
             throw new TypeError(`create: derived entropy length ${entropy.length} not allowed`);
         }
 
-        const salt = randomBytes(SALT_BYTES);
-        const kdfKey = await argon2.deriveKeyV3(password, salt);
         try {
-            const aesKey = await aesGcm.importKey(kdfKey);
-            const blob = packBlob(entropy);
-            const nonce = aesGcm.generateNonce();
-            const cipherText = await aesGcm.seal(aesKey, nonce, blob, KEYSTORE_AAD);
-            blob.fill(0);
-            entropy.fill(0);
-
             const record = {
                 id: "main",
                 ...(register33 === true && import.meta.env?.VITE_LOGOS_TESTNET21 === "1"
                     ? { registration33: import.meta.env.VITE_BOUND_PAYMENT_DOMAIN } : {}),
                 format_version: KEYSTORE_FORMAT_VERSION,
-                kdf_version: 3,
-                kdf_salt: bytesToHex(salt),
-                aes_nonce: bytesToHex(nonce),
-                ciphertext: bytesToHex(cipherText),
+                ...await encryptRecord(password, entropy),
                 created_at_unix: Math.floor(Date.now() / 1000),
             };
             // The preliminary check avoids needless work. Only add() decides who wins.
@@ -189,11 +179,36 @@ export async function create({ password, mnemonic, strengthBits, register33 = fa
                 throw e;
             }
         } finally {
-            kdfKey.fill(0);
+            entropy.fill(0);
         }
         return { mnemonic: chosenMnemonic };
     } finally {
         db.close();
+    }
+}
+
+// Verify the replacement envelope before committing it. A rejected write
+// leaves the old key derivation parameters and ciphertext together.
+async function encryptRecord(password, entropy) {
+    const salt = randomBytes(SALT_BYTES);
+    const raw = await argon2.deriveKeyV3(password, salt);
+    const blob = packBlob(entropy);
+    try {
+        const key = await aesGcm.importKey(raw);
+        const nonce = aesGcm.generateNonce();
+        const cipher = await aesGcm.seal(key, nonce, blob, KEYSTORE_AAD);
+        const roundtrip = await aesGcm.open(key, nonce, cipher, KEYSTORE_AAD);
+        try {
+            if (roundtrip.length !== blob.length || !roundtrip.every((b, i) => b === blob[i]))
+                throw new KeystoreCorruptError("verification failed");
+        } finally {
+            roundtrip.fill(0);
+        }
+        return { kdf_version: 3, kdf_salt: bytesToHex(salt),
+            aes_nonce: bytesToHex(nonce), ciphertext: bytesToHex(cipher) };
+    } finally {
+        raw.fill(0);
+        blob.fill(0);
     }
 }
 
@@ -241,8 +256,22 @@ export async function unlock(password) {
                 }
                 throw err;
             }
-            const entropy = unpackBlob(blob);
-            blob.fill(0);
+            let entropy;
+            try {
+                entropy = unpackBlob(blob);
+            } finally {
+                blob.fill(0);
+            }
+            if (record.kdf_version === 2) {
+                try {
+                    const encrypted = await encryptRecord(password, entropy);
+                    if (!await upgradeRecord(db, record, encrypted))
+                        throw new Error("keystore changed");
+                } catch {
+                    entropy.fill(0);
+                    throw new Error("Не удалось обновить хранилище. Проверьте свободное место и повторите вход.");
+                }
+            }
 
             // mnemonic is a string — derived once at unlock and held by
             // the session. Strings are immutable in JS so we can only

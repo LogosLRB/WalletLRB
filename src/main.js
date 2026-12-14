@@ -12,27 +12,11 @@ import * as derive from "./derive.js";
 import { App } from "./ui/app.js";
 import { html } from "./ui/htm.js";
 
-const VERSION = typeof __WALLET_VERSION__ !== "undefined" ? __WALLET_VERSION__ : "v560";
-
-// Devtools handle — preserved across S1a-d. Smoke scripts and dev
-// inspectors still rely on `window.LOGOS_WALLET.crypto / keystore /
-// derive`.
-const handle = Object.freeze({
-    version: VERSION,
-    crypto: cryptoLib,
-    keystore,
-    derive,
-});
-
-// eslint-disable-next-line no-undef
-globalThis.LOGOS_WALLET = handle;
-
-export const LOGOS_WALLET = handle;
-export { cryptoLib as crypto, keystore, derive };
-
 if (import.meta.env?.DEV) {
-    // eslint-disable-next-line no-console
-    console.info(`LOGOS Wallet ${VERSION} — UI mounted`);
+    // Diagnostic entry points are for local development only.
+    const version = typeof __WALLET_VERSION__ !== "undefined" ? __WALLET_VERSION__ : "v560";
+    globalThis.LOGOS_WALLET = Object.freeze({version, crypto: cryptoLib, keystore, derive});
+    console.info(`LOGOS Wallet ${version} — UI mounted`);
 }
 
 const root = document.getElementById("app");
