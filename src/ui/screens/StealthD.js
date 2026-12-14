@@ -6,6 +6,7 @@ import { getAppState, setAppState, useAppState } from "../state.js";
 import { liveHead37, localStealth37 } from "../../local_stealth37.js";
 import { stealthRid } from "../../once44.js";
 import { lastIssued27, address27, dispose27, reserve27, invite27, inviteCode27, seal27, open27, scan27, recentWindow45, matchReceipt28 } from "../../stealth27.js";
+import { inspectRounds49, roundMessage49 } from "../../roundView49.js";
 import { Send } from "./Send.js";
 
 const integer = (v, min = 1) => {
@@ -186,13 +187,34 @@ export function StealthD() {
             const pin = import.meta.env.VITE_LOGOS_SEAT25_PIN, at = import.meta.env.VITE_LOGOS_SEAT25_ACTIVATION;
             const seat = pin === undefined && at === undefined ? null : { pin, activation:Number(at) };
             update("Проверяем блоки " + range.from + "–" + range.to + "…");
+            const publicBlocks = [];
             const result = await scan27({chain,root:session.secrets,domain,chainId:net.chainId,seat,
-                ...range,current,onPage:h => { if (current()) update("Проверен блок " + h); }});
-            if (current()) showRecent(result);
+                ...range,current,onPublicBlock:b => publicBlocks.push({
+                    height:b.height,hash:b.block_hash,time:b.timestamp_ms,transactions:b.txs.length,
+                    txids:b.txs.map(t => t.id)
+                }),onPage:h => { if (current()) update("Проверен блок " + h); }});
+            if (current()) showRecent({...result,publicBlocks});
         } catch (e) {
             if (current()) throw e?.kind === "transport" ? e :
                 Error("Не удалось проверить весь диапазон. Повторите проверку позже.");
         }
+    });
+    const verifyRecent = run(async () => {
+        if (!recent) return;
+        const epoch = generation.current;
+        const current = () => valid() && !document.hidden && generation.current === epoch;
+        if (!current()) return;
+        showRecent({...recent,roundCheck:null});
+        let roundCheck = {status:"unavailable"};
+        try {
+            const head = await liveHead37(chain, session, current);
+            if (!current()) return;
+            if (head.finalized >= recent.to && recent.publicBlocks.length === recent.to - recent.from + 1) {
+                roundCheck = await inspectRounds49(recent.publicBlocks,current,
+                    h => update("Проверяем подписи блока " + h + "…"));
+            }
+        } catch { /* Keep the ordinary scan visible after an unavailable optional check. */ }
+        if (current()) showRecent({...recent,roundCheck});
     });
     const search = run(async () => {
         setScan(null);
@@ -272,6 +294,11 @@ export function StealthD() {
                         <${Button} disabled=${busy} kind="secondary" onClick=${() => saveReceipt(r)}>Скачать квитанцию блока<//>
                     </p>`)}
                     <p>Проверка не подтверждает полноту истории или текущий баланс. В квитанции видны публичные данные блока.</p>
+                    <${Button} kind="secondary" disabled=${busy} onClick=${verifyRecent}>Проверить подписи всех блоков<//>
+                    <p>Дополнительная проверка запросит по одному сертификату для каждой высоты, включая пустые блоки. Совпадения не отправляются.</p>
+                    ${recent.roundCheck && html`<p role="status" data-once="round-check" data-round=${recent.roundCheck.status}>
+                        ${roundMessage49(recent.roundCheck)}
+                    </p>`}
                     ${recent.from > 1 && html`<${Button} kind="secondary" disabled=${busy} onClick=${recentSearch(recent.from)}>Предыдущие 32 блока<//>`}
                     <${Button} kind="secondary" disabled=${busy} onClick=${() => showRecent(null)}>Скрыть результат<//>
                 </div>`}`}

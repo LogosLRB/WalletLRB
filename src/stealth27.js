@@ -166,7 +166,7 @@ export async function matchReceipt28({file,root,domain,chainId,first,last,seat=n
     return {match,first,last,txid:result.txid,height:result.height,amount:result.amount};
 }
 
-export async function scan27({chain,root,domain,chainId,first,last,from,to,seat,current=()=>true,onPage=()=>{}}){
+export async function scan27({chain,root,domain,chainId,first,last,from,to,seat,current=()=>true,onPage=()=>{},onPublicBlock=()=>{}}){
     n32(first);n32(last);salt(domain);
     requireOK(last>=first&&last-first<64&&Number.isSafeInteger(from)&&Number.isSafeInteger(to)&&from>0&&to>=from&&to-from<500);
     const expected=new Map(),seen=new Set(),rows=[];
@@ -208,6 +208,7 @@ export async function scan27({chain,root,domain,chainId,first,last,from,to,seat,
                     if(index!==undefined)rows.push({index,height:h,amount:q.amount,txid:q.txid,record});
                 }
             }
+            onPublicBlock(b);
             h++;
         }
         onPage(h-1);
