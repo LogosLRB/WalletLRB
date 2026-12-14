@@ -1,9 +1,10 @@
+import { paymentOutcomeUnknown } from "../src/payment_policy.js";
 import { describe, expect, it } from "vitest";
 import bs58 from "bs58";
 import { ed25519 } from "@noble/curves/ed25519";
 import { checkedRecipient, paymentAddress, paymentAddressCode } from "../src/payment_recipient.js";
 import { _internal, confirmAction } from "../src/ui/verify.js";
-import { deferredFeeFromRefusal, transferDebit } from "../src/fees.js";
+import { deferredFeeFromRefusal, transferDebit, transferableBalance } from "../src/fees.js";
 
 const address = (length, fill) => bs58.encode(new Uint8Array(length).fill(fill));
 
@@ -32,22 +33,33 @@ describe("payment recipient", () => {
         expect(paymentAddressCode(replacement)).not.toEqual(paymentAddressCode(rid));
     });
 
-    it("requires the complete confirmed address and rejects stale dialogs", async () => {
-        const a = address(32, 1);
-        const b = address(32, 2);
-        const old = confirmAction({ requiredText: a });
+    it("confirms exactly one immutable preview and rejects a replaced dialog", async () => {
+        const form = { fields: [{ label: "Recipient", value: address(32, 1) }] };
+        const old = confirmAction(form);
         const oldRequest = _internal.getCurrent().req;
-        const next = confirmAction({ requiredText: b });
+        const next = confirmAction(form);
+        const shown = _internal.getCurrent().req;
+        form.fields[0].value = address(32, 2);
+        expect(shown.fields[0].value).toBe(address(32, 1));
+        expect(Object.isFrozen(shown.fields[0])).toBe(true);
         expect(await old).toBe(false);
-        _internal.accept(a, oldRequest);
-        _internal.accept(b.slice(0, 10));
-        expect(_internal.getCurrent()).not.toBe(null);
-        _internal.accept(b);
+        _internal.accept(oldRequest);
+        expect(_internal.getCurrent()?.req).toBe(shown);
+        _internal.accept(shown);
         expect(await next).toBe(true);
+        expect(_internal.getCurrent()).toBe(null);
     });
 });
 
 describe("effective transfer debit", () => {
+    it("reserves the network fee, including when the account cannot cover it", () => {
+        expect(transferableBalance(100000000, 783)).toBe(99999217n);
+        expect(transferableBalance(784n, 0)).toBe(1n);
+        expect(transferableBalance(783, 783)).toBe(0n);
+        expect(transferableBalance(1, 783)).toBe(0n);
+        expect(() => transferableBalance(-1, 783)).toThrow();
+    });
+
     it("uses the floor on zero and low wire fees without narrowing the total", () => {
         expect(transferDebit(100n, 0n)).toEqual({ fee: 783n, total: 883n });
         expect(transferDebit(100n, 782n)).toEqual({ fee: 783n, total: 883n });
@@ -59,5 +71,16 @@ describe("effective transfer debit", () => {
         expect(deferredFeeFromRefusal({ ok: false, info: "deferred minimum signed fee 1566 microLGN" })).toBe(1566n);
         expect(deferredFeeFromRefusal({ ok: true, info: "deferred minimum signed fee 1566 microLGN" })).toBe(null);
         expect(deferredFeeFromRefusal({ ok: false, info: "deferred minimum signed fee 18446744073709551616 microLGN" })).toBe(null);
+    });
+});
+
+describe("ordinary payment dispatch", () => {
+    it("reads status after lost acknowledgement or mismatched txid", () => {
+        for (const err of [{status:503},{status:408},{kind:"network"},{wrongId:true},{kind:"parse"}])
+            expect(paymentOutcomeUnknown(err)).toBe(true);
+    });
+    it("keeps explicit refusals separate from missing acknowledgements", () => {
+        for (const err of [{status:422},{status:409},{status:429},{refused:true}])
+            expect(paymentOutcomeUnknown(err)).toBe(false);
     });
 });

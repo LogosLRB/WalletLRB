@@ -90,3 +90,11 @@ export function paymentReceipt(txid, domain, receipt, head) {
         return { state: "finalized", height: receipt.height, terminal: true };
     return unknown;
 }
+
+// Used only after a signed payment was handed to the transport. This is
+// permission to read the status of our ID, never permission to send again.
+export function paymentOutcomeUnknown(error) {
+    if (error?.refused === true) return false;
+    const code = error?.status;
+    return !Number.isInteger(code) || code < 400 || code === 408 || code >= 500;
+}

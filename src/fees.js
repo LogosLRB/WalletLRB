@@ -64,3 +64,10 @@ export function deferredFeeFromRefusal(body) {
         return null;
     }
 }
+
+/** Most that can be sent after reserving the effective network fee. */
+export function transferableBalance(balance, wireFee) {
+    const funds = asU64(balance);
+    const { fee } = transferDebit(0n, wireFee);
+    return funds > fee ? funds - fee : 0n;
+}

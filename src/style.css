@@ -879,6 +879,25 @@ body.theme-light .topbar {
     flex-direction: column;
     gap: var(--sp-2);
 }
+/* Allow the entire confirmation and both actions to remain reachable on a phone. */
+.modal-overlay .modal-card {
+    min-width: 0;
+    max-height: 100%;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    overflow-wrap: anywhere;
+}
+.modal-overlay .modal-card > * {
+    flex-shrink: 0;
+    min-width: 0;
+}
+.modal-card .kv-row { grid-template-columns: minmax(0, 1fr) minmax(0, 2fr); }
+.modal-card .kv-value { min-width: 0; }
+.modal-card .modal-actions .btn { max-width: 100%; white-space: normal; }
+@media (max-width: 480px) {
+    .modal-card .kv-row { grid-template-columns: minmax(0, 1fr); gap: 2px; }
+    .modal-card .modal-actions .btn { width: 100%; }
+}
 .modal-title {
     margin: 0 0 var(--sp-2);
     font-size: 1.15rem;

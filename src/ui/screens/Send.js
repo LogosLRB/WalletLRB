@@ -28,9 +28,9 @@ import { sendStealthValue, RecipientNotRegisteredError } from "../../stealth_sen
 import { confirmedByHeight35 } from "../../height_receipt35.js";
 import { checkReleaseReceipt } from "../../round_finality.js";
 import { computeTxId } from "../../canonical.js";
-import { protectedAccount, signPinnedPayment, paymentReceipt } from "../../payment_policy.js";
+import { protectedAccount, signPinnedPayment, paymentReceipt, paymentOutcomeUnknown } from "../../payment_policy.js";
 import { committedAddressPrefix, hybridPaymentRid, signLgnTransferV559 } from "../../tx.js";
-import { FEE_TIERS, DEFAULT_FEE_TIER, feeForTier, transferDebit, deferredFeeFromRefusal } from "../../fees.js";
+import { FEE_TIERS, DEFAULT_FEE_TIER, feeForTier, transferDebit, transferableBalance, deferredFeeFromRefusal } from "../../fees.js";
 import {
     Button,
     Card,
@@ -42,7 +42,7 @@ import {
     shortRid,
 } from "../components.js";
 import { confirmAction } from "../verify.js";
-import { checkedRecipient, paymentAddress } from "../../payment_recipient.js";
+import { checkedRecipient, paymentAddress, paymentAddressCode } from "../../payment_recipient.js";
 
 const EXPLORER_BASE = "https://logosblockchain.com/explorer/";
 
@@ -52,6 +52,25 @@ export function Send({ single = null, initialRecipient = "" } = {}) {
     useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
     const testnet21 = import.meta.env?.VITE_LOGOS_TESTNET21 === "1";
     const app = useAppState();
+    const ordinaryD = testnet21 && !once;
+    const [reloadId, reload] = useState(0);
+    // Opening Send while the dashboard is still loading cancels its request.
+    // Recover the missing network profile here, without requesting a grant.
+    useEffect(() => {
+        if (!ordinaryD || !app.chain || !app.session || app.head) return;
+        let active = true;
+        const current = () => active && getAppState().session === app.session &&
+            getAppState().chain === app.chain && !app.session.locked;
+        app.chain.head().then(head => {
+            if (!current()) return;
+            const policy = protectedAccount(head, app.chain.paymentNetworkDomain, app.session.secrets);
+            if (policy.error) { setErr(policy.error); return; }
+            setAppState({ head });
+        }).catch(() => {
+            if (current()) setErr("Не удалось проверить сеть. Обновите счёт и повторите.");
+        });
+        return () => { active = false; };
+    }, [ordinaryD, app.chain, app.session, app.head, reloadId]);
     const [recipient, setRecipient] = useState(initialRecipient);
     const [contactAddress, setContactAddress] = useState("");
     const [contactLabel, setContactLabel] = useState("");
@@ -69,8 +88,9 @@ export function Send({ single = null, initialRecipient = "" } = {}) {
     const [reported, setReported] = useState(null);
     const okTxid = ticket?.chain === app.chain && ticket?.owner === owner ? ticket?.id : null;
     const receipt = reported?.ticket === ticket ? reported?.receipt : null;
+    const waiting = ordinaryD && ticket?.uncertain && !receipt?.terminal;
     const label = {
-        pending: ticket?.once ? "Ожидается подтверждение перевода в блоке." : "Узел принял перевод. Ожидается финализация.",
+        pending: ticket?.uncertain && !receipt ? "Проверяем статус по локальному TXID." : ticket?.once ? "Ожидается подтверждение перевода в блоке." : "Узел принял перевод. Ожидается финализация.",
         included: "Перевод в блоке. Ожидается финализация.",
         rejected: "Узел отклонил перевод.",
         expired: "Срок ожидания истёк. Проверьте историю перед повтором.",
@@ -117,8 +137,12 @@ export function Send({ single = null, initialRecipient = "" } = {}) {
                 status = { state: "unknown", terminal: false };
             }
             if (cancelled) return;
-            setReported({ ticket, receipt: status });
-            if (!status.terminal && ++attempts < 20) timer = setTimeout(check, 1500);
+            const exhausted = !status.terminal && ++attempts >= 20;
+            if (ticket.uncertain && status.terminal) setErr(null);
+            if (ticket.uncertain && exhausted)
+                setErr("Проверка завершена без подтверждения. Сохраните TXID и сверьте историю. Повторной отправки не было.");
+            setReported({ ticket, receipt: status, exhausted });
+            if (!status.terminal && !exhausted) timer = setTimeout(check, 1500);
         };
         check();
         return () => { cancelled = true; clearTimeout(timer); };
@@ -144,7 +168,9 @@ export function Send({ single = null, initialRecipient = "" } = {}) {
         if (hybrid && !initialRecipient) app.chain?.balance(fromRid).then(value => { if (current) setHybridBalance(value); })
             .catch(() => { if (current) setHybridBalance(null); });
         return () => { current = false; };
-    }, [hybrid, fromRid, app.chain, okTxid, initialRecipient]);
+    }, [hybrid, fromRid, app.chain, okTxid, initialRecipient, ordinaryD && receipt?.state === "verified"]);
+    const networkFee = BigInt(feeForTier(DEFAULT_FEE_TIER));
+    const maxSend = balanceMicro === null ? null : transferableBalance(balanceMicro, networkFee);
 
     function parseLgnInput(s) {
         // "1" / "1.5" / ".25" → micro-LGN BigInt. Reject negatives,
@@ -178,6 +204,7 @@ export function Send({ single = null, initialRecipient = "" } = {}) {
     }
 
     async function submitTx() {
+        if (waiting || active.current) return;
         if (once && (!testnet21 || import.meta.env?.VITE_LOGOS_STEALTH27 !== "1" ||
             ticket || (initialRecipient && recipient !== initialRecipient))) return;
         setErr(null);
@@ -190,7 +217,6 @@ export function Send({ single = null, initialRecipient = "" } = {}) {
             setErr("Дождитесь получения параметров сети.");
             return;
         }
-        if (active.current) return;
         if (!fromRid || (stealth && addressMode !== "legacy")) {
             setErr("Выбранный формат адреса сейчас недоступен. Выберите счёт заново.");
             return;
@@ -220,7 +246,7 @@ export function Send({ single = null, initialRecipient = "" } = {}) {
         }
         const feeMicro = feeTier === "deferred" ? quoted : BigInt(feeForTier(feeTier));
         const debit = transferDebit(amount, feeMicro);
-        if (balanceMicro != null && debit.total > balanceMicro) {
+        if (!ordinaryD && balanceMicro != null && debit.total > balanceMicro) {
             setErr(`Ошибка: недостаточно средств. Доступно ${formatLgn(balanceMicro)}.`);
             return;
         }
@@ -229,6 +255,15 @@ export function Send({ single = null, initialRecipient = "" } = {}) {
         active.current = true;
         setBusy(true);
         try {
+            // A transfer can arrive while the form is open. An old balance
+            // must not veto an otherwise valid payment. Recheck before signing too.
+            if (ordinaryD && (balanceMicro == null || debit.total > balanceMicro)) {
+                const fresh = await app.chain.balance(fromRid);
+                if (!mounted.current || getAppState().session !== app.session || getAppState().chain !== app.chain) return;
+                if (fresh.rid !== fromRid) throw new Error("Счёт изменился. Обновите счёт.");
+                setHybridBalance(fresh);
+                requireFunds(fresh.balance, amount, feeMicro);
+            }
             const ok = await confirmAction({
                 kind: "Подтвердите перевод",
                 fields: [
@@ -241,9 +276,8 @@ export function Send({ single = null, initialRecipient = "" } = {}) {
                     { label: "Всего к списанию", value: formatLgn(debit.total) },
                     { label: "Комиссия", value: `${formatLgn(feeMicro)} · ${feeTier}` },
                 ],
-                requiredText: checked.contact ? undefined : recipientTrim,
                 note: once ? "В блоке будут видны оба адреса, сумма и время. Сверьте полный адрес. Узел получит запрос баланса отправителя." :
-                    "Сверьте полный адрес с получателем. Код помогает заметить ошибки ввода.",
+                    "Сверьте полный адрес с получателем. В блоке будут видны оба адреса, сумма и время.",
                 noteKind: "warn",
                 confirmLabel: "Подтвердить и отправить",
                 cancelLabel: "Отмена",
@@ -276,8 +310,8 @@ export function Send({ single = null, initialRecipient = "" } = {}) {
                     chain: app.chain,
                     senderSecrets,
                     confirmedDomain: account.domain,
-                    onDispatch: once ? (id,head) => {
-                        submitted = { id, domain:account.domain, chain:app.chain, owner, once:true, height:head.finalized,
+                    onDispatch: testnet21 ? (id,head) => {
+                        submitted = { id, domain:account.domain, chain:app.chain, owner, once, height:head.finalized,
                             chainId:head.chain_id, from:fromRid, to:recipientTrim, amount:Number(amount) };
                     } : null,
                     stillCurrent: () => mounted.current && getAppState().session === app.session && getAppState().chain === app.chain,
@@ -314,9 +348,19 @@ export function Send({ single = null, initialRecipient = "" } = {}) {
             setContactAddress("");
             setAmountLgn("");
         } catch (e) {
-            if (submitted && mounted.current && getAppState().session === app.session && getAppState().chain === app.chain) {
-                setTicket(submitted);
-                setErr("Нет подтверждения приёма. Идёт проверка по блокам. Не повторяйте перевод.");
+            // The ledger may already have accepted the signed envelope. Only
+            // read the locally calculated ID, never submit the transfer again.
+            if (submitted && (once || paymentOutcomeUnknown(e)) && mounted.current &&
+                getAppState().session === app.session && getAppState().chain === app.chain) {
+                setTicket(once ? submitted : { ...submitted, uncertain: true });
+                if (!once) {
+                    setRecipient("");
+                    setContactAddress("");
+                    setAmountLgn("");
+                }
+                setErr(once ? "Нет подтверждения приёма. Идёт проверка по блокам. Не повторяйте перевод." :
+                    e?.wrongId ? "Идентификатор ответа не совпал. Проверяем локальный TXID. Не повторяйте перевод." :
+                        "Нет подтверждения приёма. Идёт проверка по TXID. Не повторяйте перевод.");
                 return;
             }
             const offer = testnet21 ? null : deferredFeeFromRefusal(e?.body);
@@ -351,6 +395,10 @@ export function Send({ single = null, initialRecipient = "" } = {}) {
         const parsed = paymentAddress(recipient);
         const label = contactLabel.trim();
         if (active.current || !owner || !parsed || !label || label.length > 80) return;
+        if (testnet21 && (!committed || !parsed.address.startsWith(committedAddressPrefix))) {
+            setErr("В этой сети получателю нужен адрес lrbpq2.");
+            return;
+        }
         active.current = true;
         setBusy(true);
         try {
@@ -358,9 +406,10 @@ export function Send({ single = null, initialRecipient = "" } = {}) {
                 kind: "Сохранить проверенный платёжный контакт",
                 fields: [
                     { label: "Имя", value: label },
+                    ...(committed ? [{ label: "Идентификатор сети", value: account.domain, mono: true }] : []),
                     { label: "Полный адрес", value: parsed.address, mono: true },
+                    { label: "Код сверки адреса", value: paymentAddressCode(parsed.address), mono: true },
                 ],
-                requiredText: parsed.address,
                 note: "Для проверки используйте адрес, полученный от адресата по доверенному каналу.",
                 confirmLabel: "Сохранить",
             });
@@ -404,6 +453,15 @@ export function Send({ single = null, initialRecipient = "" } = {}) {
             <p class="balance-line">
                 ${initialRecipient ? "Баланс будет запрошен после подтверждения." : "Доступно " + formatLgn(balanceMicro)}
             </p>
+
+            ${ordinaryD && html`<div>
+                <p>Комиссия ${formatLgn(networkFee)} · Можно отправить ${formatLgn(maxSend)}</p>
+                <${Button} kind="secondary" disabled=${busy || !maxSend}
+                    onClick=${() => { setAmountLgn(formatLgn(maxSend).replace(/ LGN$/, "")); setErr(null); }}>Вся доступная сумма<//>
+                <${Button} kind="secondary" disabled=${busy} onClick=${() => {
+                    setErr(null); setHybridBalance(null); setAppState({ head: null }); reload(i => i + 1);
+                }}>Обновить счёт<//>
+            </div>`}
 
             ${contacts.length > 0 && html`<label class="field">
                 <span class="field-label">Проверенный платёжный контакт</span>
@@ -485,10 +543,10 @@ export function Send({ single = null, initialRecipient = "" } = {}) {
             ${err ? html`<${Notice} kind="error">${err}<//>` : null}
 
             <div class="btn-stack">
-                <${Button} kind="primary" busy=${busy} disabled=${!fromRid || !!(ticket && once)} onClick=${submitTx}>
+                <${Button} kind="primary" busy=${busy} disabled=${!fromRid || waiting || !!(ticket && once)} onClick=${submitTx}>
                     Отправить
                 <//>
-                <${Button} kind="secondary" disabled=${busy || !!(ticket && once)} onClick=${clearForm}>
+                <${Button} kind="secondary" disabled=${busy || !!(ticket && once) || (waiting && !(reported?.ticket === ticket && reported.exhausted))} onClick=${clearForm}>
                     Очистить
                 <//>
             </div>
@@ -541,6 +599,7 @@ async function sendTransparentV559Compat({
         chain.balance(from), committedSender ? chain.head() : null,
     ]);
     if (!stillCurrent() || balance.rid !== from) throw new Error("Счёт изменился. Подтвердите перевод заново.");
+    if (committedSender) requireFunds(balance.balance, amount, fee);
     const fields = { from, to, amount, fee, nonce: asU64(balance.nonce) + 1n };
     const body = committedSender
         ? signPinnedPayment(head, chain.paymentNetworkDomain, senderSecrets, fields, confirmedDomain)
@@ -553,9 +612,21 @@ async function sendTransparentV559Compat({
         const msg = resp?.info ?? "(no info)";
         const err = new Error(`/submit_tx refused: ${msg}`);
         err.body = resp;
+        err.refused = resp?.ok === false;
         throw err;
     }
-    if (committedSender && expected !== resp.txid)
-        throw new Error("Идентификатор ответа не совпал. Проверьте историю перед повторной отправкой.");
+    if (committedSender && expected !== resp.txid) {
+        const err = new Error("Идентификатор ответа не совпал. Проверьте историю перед повторной отправкой.");
+        err.wrongId = true;
+        throw err;
+    }
     return resp.txid;
+}
+
+function requireFunds(balance, amount, fee) {
+    const debit = transferDebit(amount, fee);
+    if (debit.total > asU64(balance)) {
+        const maximum = transferableBalance(balance, fee);
+        throw new Error(`Недостаточно средств. Комиссия ${formatLgn(debit.fee)}. Можно отправить ${formatLgn(maximum)}.`);
+    }
 }
