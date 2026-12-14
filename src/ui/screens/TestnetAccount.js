@@ -197,6 +197,9 @@ export function TestnetAccount({ receive }) {
             ${import.meta.env?.VITE_LOGOS_STEALTH27 === "1" && html`
                 <${Button} kind="secondary" onClick=${() => setRoute("/stealth")}>Стелс-RID · разовый адрес<//>
             `}
+            ${import.meta.env?.VITE_LOGOS_SHIELDED50 === "1" && data?.head?.shielded?.format === "shielded50-v1" && html`
+                <${Button} kind="secondary" onClick=${() => setRoute("/shielded")}>Скрытые платежи · CANDIDATE<//>
+            `}
             <${Button} kind="secondary" disabled=${!!progress} onClick=${reload}>Обновить<//>
         <//>
         ${data && !receive && html`<${Card} title="Последние переводы">

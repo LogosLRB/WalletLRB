@@ -41,6 +41,7 @@ import { setTheme } from "./theme.js";
 // fine — total LOC is small and tree-shake skips unused exports anyway.
 import { StealthD } from "./screens/StealthD.js";
 import { TestnetAccount } from "./screens/TestnetAccount.js";
+import { Shielded } from "./screens/Shielded.js";
 import { Dashboard } from "./screens/Dashboard.js";
 import { Inbox } from "./screens/Inbox.js";
 import { Onboarding } from "./screens/Onboarding.js";
@@ -220,6 +221,8 @@ export function App() {
     let body;
     if (testnet21 && import.meta.env?.VITE_LOGOS_STEALTH27 === "1" && route === "/stealth") {
         body = html`<${StealthD} />`;
+    } else if (testnet21 && import.meta.env?.VITE_LOGOS_SHIELDED50 === "1" && route === "/shielded") {
+        body = html`<${Shielded} />`;
     } else if (testnet21) {
         // Keep D's route set explicit so the production bundle omits other profiles.
         body = route === "/send"

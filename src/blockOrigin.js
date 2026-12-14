@@ -6,7 +6,7 @@ import { hexToBytes, bytesToHex } from "@noble/hashes/utils";
 import { ed25519 } from "@noble/curves/ed25519";
 import { verify as verifyPq } from "./crypto/ml_dsa.js";
 import { ridFromEd25519Pub, isCommittedPaymentRid } from "./tx.js";
-import { verifyFinality, verifyRegistration33, checkLedgerReceipt as ledger, checkRegistrationReceipt as grant } from "./round_finality.js";
+import { verifyFinality, verifyRegistration33, verifyShielded50, checkLedgerReceipt as ledger, checkRegistrationReceipt as grant } from "./round_finality.js";
 const text = new TextEncoder();
 const utf8 = s => text.encode(s);
 const valid = b => { if (!b) throw Error("unverified block"); };
@@ -91,6 +91,12 @@ function signedOperation(envelope,b,expect,genesis){
         const qc=verifyRegistration33(envelope,{...common,rid});
         valid(qc.verified && qc.block===b.block_hash);
         return {kind:"registration",votes:qc.voters.length};
+    }
+    if(p.format==="shielded50-v1"){
+        valid(!b.txs.length);
+        const qc=verifyShielded50(envelope,common);
+        valid(qc.verified && qc.block===b.block_hash);
+        return {kind:"shielded",votes:qc.voters.length,shielded:qc.shielded};
     }
     valid(p.format==="round21-v1" && b.txs.length>0);
     let votes=0;

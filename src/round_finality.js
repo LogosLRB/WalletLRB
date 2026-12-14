@@ -118,14 +118,35 @@ export function checkPaymentSignatures(tx) {
     } catch { return false; }
 }
 
+// LRB50 candidate: a shielded round carries only public operation data (no amounts beyond pub_in/pub_out).
+const OP50 = "anchor,cm,enc,fee,nf,proof,pub_in,pub_out,recipient";
+function shieldedOps50(list) {
+    check(Array.isArray(list) && list.length >= 1 && list.length <= 2);
+    return list.map(op => {
+        const keys = Object.keys(op).sort();
+        check(keys.join() === OP50 || keys.join() === OP50.replace(",recipient", ""));
+        check(id(op.anchor) && Array.isArray(op.nf) && op.nf.length === 2 && op.nf.every(id) &&
+            Array.isArray(op.cm) && op.cm.length === 2 && op.cm.every(id) && op.fee === 783 &&
+            natural(op.pub_in) && natural(op.pub_out) && !(op.pub_in > 0 && op.pub_out > 0) &&
+            (op.pub_out > 0) === (op.recipient !== undefined) &&
+            (op.recipient === undefined || isCommittedPaymentRid(op.recipient)) &&
+            Array.isArray(op.enc) && op.enc.length === 2 && op.enc.every(e => typeof e === "string" && e.length === 1640) &&
+            typeof op.proof === "string" && op.proof.length <= 240000);
+        return Object.freeze({ kind: op.pub_in > 0 ? "shield" : op.pub_out > 0 ? "unshield" : "transfer",
+            nf: op.nf, cm: op.cm, pub_in: op.pub_in, pub_out: op.pub_out, fee: op.fee, recipient: op.recipient ?? null });
+    });
+}
+
 function verify(record, expected, registration = false) {
+    const shielded = registration === "shielded50";
+    if (shielded) registration = false;
     const { txid, domain, chain, height } = expected;
-    check((registration ? isCommittedPaymentRid(expected.rid) : id(txid)) && id(domain) && typeof chain === "string" &&
+    check((registration ? isCommittedPaymentRid(expected.rid) : shielded ? txid === undefined : id(txid)) && id(domain) && typeof chain === "string" &&
         /^logos-lrb21-test-[0-9a-f]{32}$/.test(chain) && natural(height) && height > 0);
-    check((registration ? record.txid === undefined : record.txid === txid) && record.height === height);
+    check((registration || shielded ? record.txid === undefined : record.txid === txid) && record.height === height);
     const { format, genesis, value, votes } = record.proof;
-    check(format === (registration ? "registration33-v1" : "round21-v1") && Array.isArray(votes) && votes.length >= 3 && votes.length <= 4);
-    if (registration) {
+    check(format === (registration ? "registration33-v1" : shielded ? "shielded50-v1" : "round21-v1") && Array.isArray(votes) && votes.length >= 3 && votes.length <= 4);
+    if (registration || shielded) {
         const fields = (item, names) => Object.keys(item).sort().join() === names;
         check(fields(record, "height,proof") && fields(record.proof, "format,genesis,value,votes"));
         for (const vote of votes) check(fields(vote, "round,sig,step,value,voter") && fields(vote.sig, "ed,ml"));
@@ -150,10 +171,14 @@ function verify(record, expected, registration = false) {
     const b = proposal.block;
     check(b.height === height && id(b.block_hash) && typeof b.prev_hash === "string" &&
         (height === 1 || id(b.prev_hash)) && proposal.treasury == null &&
-        Array.isArray(b.txs) && (registration ? b.txs.length === 0 : b.txs.length > 0) && b.txs.length <= batch &&
-        natural(b.timestamp_ms) && (registration || record.timestamp_ms === b.timestamp_ms));
-    let tx;
-    if (registration) {
+        Array.isArray(b.txs) && (registration || shielded ? b.txs.length === 0 : b.txs.length > 0) && b.txs.length <= batch &&
+        natural(b.timestamp_ms) && (registration || shielded || record.timestamp_ms === b.timestamp_ms));
+    let tx, ops;
+    if (shielded) {
+        check(proposal.registration === undefined && !plan &&
+            Object.keys(proposal).sort().join() === "block,observations,shielded");
+        ops = shieldedOps50(proposal.shielded);
+    } else if (registration) {
         const g = proposal.registration;
         check(g && Object.keys(g).sort().join() === "campaign,domain,ed,ml,pq,rid,sig" &&
             g.domain === domain && g.campaign === campaign && g.rid === expected.rid && !plan);
@@ -162,7 +187,7 @@ function verify(record, expected, registration = false) {
         check(committedPaymentRid(ed, ml) === g.rid);
         dual(registrationMessage(domain, g.rid), ed, ml, hex(g.sig, 64), hex(g.pq, PQ_SIG_BYTES));
     } else {
-        check(proposal.registration === undefined);
+        check(proposal.registration === undefined && proposal.shielded === undefined);
         const matches = b.txs.filter(t => t.id === txid);
         check(matches.length === 1);
         tx = matches[0];
@@ -187,6 +212,7 @@ function verify(record, expected, registration = false) {
     }
     if (registration) return { verified: true, height, rid: expected.rid, micro,
         round, block: b.block_hash, voters: [...seen] };
+    if (shielded) return { verified: true, height, round, block: b.block_hash, voters: [...seen], shielded: Object.freeze(ops) };
     return { verified: true, height, txid, round, block: b.block_hash, voters: [...seen],
         from: tx.from, to: tx.to, amount: tx.amount, nonce: tx.nonce };
 }
@@ -223,4 +249,10 @@ export function checkRegistrationReceipt(record, height) {
         return verifyRegistration33(record, { rid, height, domain: import.meta.env.VITE_BOUND_PAYMENT_DOMAIN,
             chain: import.meta.env.VITE_BOUND_PAYMENT_CHAIN_ID });
     } catch { return { verified: false }; }
+}
+
+/** LRB50 candidate: quorum certificate of a shielded round (public operation fields only). */
+export function verifyShielded50(record, expected) {
+    try { return verify(record, { ...expected, txid: undefined }, "shielded50"); }
+    catch { return { verified: false }; }
 }

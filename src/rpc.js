@@ -135,6 +135,27 @@ export class ChainClient {
         return this.#getJson("/finality/" + id);
     }
 
+    // ─── LRB50 candidate: shielded pool (Testnet D) ───
+    async shieldedState() {
+        return this.#getJson("/shielded/state");
+    }
+    async shieldedLeaves(from, limit = 89) {
+        if (!Number.isSafeInteger(from) || from < 0 || !Number.isSafeInteger(limit) || limit < 1 || limit > 89)
+            throw new TypeError("Invalid leaf range");
+        return this.#getJson(`/shielded/leaves?from=${from}&limit=${limit}`);
+    }
+    async shieldedNullifier(nf) {
+        if (typeof nf !== "string" || !/^[0-9a-f]{64}$/.test(nf)) throw new TypeError("Invalid nullifier");
+        return this.#getJson("/shielded/nullifier/" + nf);
+    }
+    async shieldedOps(height) {
+        if (!Number.isSafeInteger(height) || height < 1) throw new TypeError("Invalid block height");
+        return this.#getJson("/shielded/ops/" + height);
+    }
+    async shieldedSubmit(op) {
+        return this.#postJson("/shielded/submit", op);
+    }
+
     async txStatus(id) {
         if (typeof id !== "string" || !/^[0-9a-f]{64}$/.test(id)) throw new TypeError("Invalid payment ID");
         return this.#getJson("/tx_status/" + id);

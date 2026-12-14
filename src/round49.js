@@ -87,11 +87,12 @@ export function checkRound49(record, height, floor) {
         const value = parse(proof.value,512*1024);
         const empty = proof.format === "round49-empty-v1";
         const grant = proof.format === "registration33-v1";
-        check(empty || grant || proof.format === "round21-v1");
-        fields(value,grant ? ["registration","block","observations"] : ["block","observations"]);
+        const shielded = proof.format === "shielded50-v1";
+        check(empty || grant || shielded || proof.format === "round21-v1");
+        fields(value,grant ? ["registration","block","observations"] : shielded ? ["shielded","block","observations"] : ["block","observations"]);
         const b = value.block;
         check(b.height === height && Array.isArray(value.observations) && Array.isArray(b.txs));
-        check((empty || grant) ? b.txs.length === 0 : b.txs.length > 0);
+        check((empty || grant || shielded) ? b.txs.length === 0 : b.txs.length > 0);
         if (floor !== undefined) {
             check(floor.domain === domain && floor.chain === chain && nat(floor.height) &&
                 floor.height > 0 && floor.height + 1 === height && id(floor.block) && floor.block === b.prev_hash);
@@ -105,7 +106,7 @@ export function checkRound49(record, height, floor) {
             emptyQuorum(proof,b,domain);
         } else {
             check(author.mode === "quorum" && author.certifiedInclusion === true &&
-                author.quorum === proof.votes.length && author.operation === (grant ? "registration" : "payment"));
+                author.quorum === proof.votes.length && author.operation === (grant ? "registration" : shielded ? "shielded" : "payment"));
         }
         const checkpoint = Object.freeze({chain,domain,height,block:b.block_hash,timestamp_ms:b.timestamp_ms});
         return Object.freeze({verified:true,certifiedRound:true,proposerDual:true,quorum:proof.votes.length,
