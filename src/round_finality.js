@@ -95,6 +95,29 @@ function seatPolicy(raw, trusted, height, domain, members, committee, feed) {
     return pin;
 }
 
+function verifySignedFields(tx, txid, domain, record) {
+    check(tx.network_domain === domain && tx.from === record.from && tx.to === record.to &&
+        tx.amount === record.amount && tx.nonce === record.nonce && tx.from !== tx.to &&
+        isCommittedPaymentRid(tx.to) && tx.bundle_verified === false &&
+        natural(tx.amount) && tx.amount > 0 && natural(tx.nonce) && tx.nonce > 0 &&
+        (tx.fee === 0 || tx.fee === 783) && tx.stealth_meta == null && tx.payload == null);
+    const ed = bytes(tx.public_key, 32);
+    const pq = hex(tx.pq_public_key, PQ_PK_BYTES);
+    const body = { ...tx, pq_public_key: pq };
+    check(committedPaymentRid(ed, pq) === tx.from && computeTxId(body) === txid);
+    dual(canonicalForSigning(body), ed, pq, bytes(tx.signature, 64), hex(tx.pq_signature, PQ_SIG_BYTES));
+}
+
+// Verifies sender authorization only. No claim about inclusion or finality.
+export function checkPaymentSignatures(tx) {
+    try {
+        const domain = import.meta.env?.VITE_BOUND_PAYMENT_DOMAIN;
+        check(import.meta.env?.VITE_LOGOS_TESTNET21 === "1" && id(domain) && id(tx.id));
+        verifySignedFields(tx, tx.id, domain, tx);
+        return true;
+    } catch { return false; }
+}
+
 function verify(record, expected, registration = false) {
     const { txid, domain, chain, height } = expected;
     check((registration ? isCommittedPaymentRid(expected.rid) : id(txid)) && id(domain) && typeof chain === "string" &&
@@ -143,16 +166,7 @@ function verify(record, expected, registration = false) {
         const matches = b.txs.filter(t => t.id === txid);
         check(matches.length === 1);
         tx = matches[0];
-        check(tx.network_domain === domain && tx.from === record.from && tx.to === record.to &&
-            tx.amount === record.amount && tx.nonce === record.nonce && tx.from !== tx.to &&
-            isCommittedPaymentRid(tx.to) && tx.bundle_verified === false &&
-            natural(tx.amount) && tx.amount > 0 && natural(tx.nonce) && tx.nonce > 0 &&
-            (tx.fee === 0 || tx.fee === 783) && tx.stealth_meta == null && tx.payload == null);
-        const ed = bytes(tx.public_key, 32);
-        const pq = hex(tx.pq_public_key, PQ_PK_BYTES);
-        const body = { ...tx, pq_public_key: pq };
-        check(committedPaymentRid(ed, pq) === tx.from && computeTxId(body) === txid);
-        dual(canonicalForSigning(body), ed, pq, bytes(tx.signature, 64), hex(tx.pq_signature, PQ_SIG_BYTES));
+        verifySignedFields(tx, txid, domain, record);
     }
     const epoch = Math.floor(height / 233);
     const contextBody = [plan ? "LOGOS/TESTNET25/ROUNDS/v1" : "LOGOS/LAB12/ROUND",

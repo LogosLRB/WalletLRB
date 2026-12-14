@@ -92,3 +92,16 @@ A protected address conceals the underlying public key until a spend reveals it.
 ### Integration checks
 
 Run `npm ci` with a supported Node version. Set `LRB_CANONICAL_HELPER` to the matching executable supplied by the node build for cross-language tests. Run `npm test -- --maxWorkers=1`, `npm run build`, `node test_v3_local.mjs`, `node test_v4_roundtrip.mjs` and `node test_ratchet.mjs`. For the optional offline vector check, follow the fixture instructions in scripts/acvp.mjs. Use an independently verified network configuration for the target deployment. Do not derive trust from a reply by the RPC being checked.
+
+## Testnet D web v48.1 · 2026-12-14
+
+- Optional single-payment statement under history. Check the recipient code over
+  an authenticated independent channel before export. Only the requester's
+  current browser session can decrypt the response with its ephemeral keys.
+  Approval is local. No identity service, legal mandate or proof of the file
+  sender's identity is provided. The auditor can retain or redistribute plaintext.
+- Sender authorization is verified separately from quorum inclusion. For
+  independent inclusion verification keep the full ledger receipt. Both amounts
+  and transaction endpoints remain public on this network.
+- The explorer verifier additionally checks the two block author signatures.
+  No change to network pins, wallet seeds, signatures, balances or consensus.

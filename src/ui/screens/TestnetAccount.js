@@ -1,3 +1,4 @@
+import { IssueStatement, ReceiveStatement } from "../Audit48.js";
 import { verifyHistory } from "../../history44.js";
 import { WalletUpdate } from "../WalletUpdate.js";
 import { setRoute } from "../router.js";
@@ -84,6 +85,7 @@ function PaymentHistory({ view, current, row }) {
                 if (current()) downloadGrant({file:JSON.stringify(status.receipt.record)}, "logos-receipt-" + row.height + ".json");
             }}>Сохранить квитанцию</button>
             <a href="/explorer/#local" rel="noopener noreferrer" target="_blank">Проверить файл локально</a></p>`}
+        ${status?.receipt && html`<${IssueStatement} record=${status.receipt.record} row=${row} owner=${view.rid} current=${current} />`}
         <details open=${publicRow === row} onToggle=${e => disclose(e.currentTarget.open && !document.hidden ? row : null)}>
             <summary>Публичный поиск</summary>
             ${publicRow === row && html`<p>Идентификатор попадёт в ссылку и может сохраниться в истории браузера.
@@ -198,6 +200,7 @@ export function TestnetAccount({ receive }) {
             <${Button} kind="secondary" disabled=${!!progress} onClick=${reload}>Обновить<//>
         <//>
         ${data && !receive && html`<${Card} title="Последние переводы">
+            <${ReceiveStatement} current=${sameAccount} />
             ${!data.history ? "История временно недоступна." : !data.history.length ? "Переводов пока нет." :
                 data.history.map(row => html`<${PaymentHistory} view=${data} row=${row}
                     current=${sameAccount} key=${row.txid} />`)}

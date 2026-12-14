@@ -17,7 +17,7 @@ const feed = {sources: members.map((id,group) => ({id,group}))};
 const wire = x => new TextEncoder().encode(JSON.stringify(x));
 const profile = ["LOGOS/TESTNET21/GENESIS/v1","4/3+dual-from-1",allocation,members,feed,id(A),true,0,8,0];
 const network = blake3(wire(profile)), domain = bytesToHex(network);
-function sample(height=233,epoch=1) {
+function sample(height=233,epoch=1,other=false) {
     const signed = signCommittedPayment({from:id(A),to:id(B),amount:17,fee:783,nonce:1,networkDomain:domain,
         ed25519Seed:A.a.secretKey,mlDsaPk:A.b.publicKey,mlDsaSk:A.b.secretKey});
     const txid = computeTxId({...signed,pq_public_key:A.b.publicKey});
@@ -26,6 +26,13 @@ function sample(height=233,epoch=1) {
         signature:[...hexToBytes(signed.sig_hex)],fee:783,network_domain:domain,bundle_verified:false,
         pq_public_key:signed.pq_pk_hex,pq_signature:signed.pq_sig_hex};
     const block = {height,prev_hash:"77".repeat(32),block_hash:"33".repeat(32),timestamp_ms:13,txs:[tx]};
+    if (other) {
+        const signed2 = signCommittedPayment({from:id(B),to:id(A),amount:29,fee:783,nonce:2,networkDomain:domain,
+            ed25519Seed:B.a.secretKey,mlDsaPk:B.b.publicKey,mlDsaSk:B.b.secretKey});
+        block.txs.push({...tx,id:computeTxId({...signed2,pq_public_key:B.b.publicKey}),from:id(B),to:id(A),amount:29,nonce:2,
+            public_key:[...B.a.publicKey],signature:[...hexToBytes(signed2.sig_hex)],
+            pq_public_key:signed2.pq_pk_hex,pq_signature:signed2.pq_sig_hex});
+    }
     const proposal = {block, observations:[]};
     const context = [...blake3(wire(["LOGOS/LAB12/ROUND",[...network],members,feed,epoch,height,block.prev_hash]))];
     const value = [...blake3(wire(proposal))];
@@ -174,4 +181,63 @@ it("warm committee points never replace either signature or pin check", () => {
         }
     }
     expect(verifyFinality(record,{...expected,domain:"00".repeat(32)}).verified).toBe(false);
+});
+
+import { auditSession, closeAudit, auditCode, singleOrder, encryptOrder, readOrder } from "../src/audit48.js";
+import { checkPaymentSignatures } from "../src/round_finality.js";
+function pinned() {
+    vi.stubEnv("VITE_LOGOS_TESTNET21","1");
+    vi.stubEnv("VITE_BOUND_PAYMENT_DOMAIN",domain);
+    vi.stubEnv("VITE_BOUND_PAYMENT_CHAIN_ID",chain);
+}
+const flip = (s,i) => s.slice(0,i) + (s[i] === "f" ? "0":"f") + s.slice(i+1);
+it("discloses one signed instruction from a two-order quorum without the other transaction or local metadata",async()=>{
+    pinned();
+    const r=sample(233,1,true).record;
+    r.local="private contact";
+    const s=auditSession(), t=auditSession();
+    const seal = target => encryptOrder(r,r,id(A),target.file,auditCode(target.file));
+    const a=await seal(s), b=await seal(t);
+    expect(a.length).toBe(35072);
+    expect(a).not.toBe(b);
+    expect(a).not.toContain(r.txid);
+    await expect(readOrder(t,a)).rejects.toThrow();
+    for(const i of [0,8,90,2250,2310,a.length-1]){
+        await expect(readOrder(s,flip(a,i))).rejects.toThrow();
+    }
+    const p=readOrder(s,a);
+    await expect(readOrder(s,a)).rejects.toThrow();
+    const v=await p;
+    expect(v).toEqual(JSON.parse(r.proof.value).block.txs[0]);
+    expect(v).toEqual(await readOrder(t,b));
+    expect(checkPaymentSignatures(v)).toBe(true);
+    expect(s.closed && s.dh.every(x=>!x) && s.dk.every(x=>!x)).toBe(true);
+    await expect(readOrder(s,a)).rejects.toThrow();
+});
+it("requires owner, matching row, complete certificate, network and explicit recipient confirmation",async()=>{
+    pinned();
+    const s=auditSession();
+    expect(()=>singleOrder(record,record,"stranger")).toThrow();
+    expect(()=>singleOrder(record,{...record,amount:18},id(A))).toThrow();
+    expect(()=>singleOrder({...record,proof:null},record,id(B))).toThrow();
+    expect(()=>auditCode(flip(s.file,10))).toThrow();
+    expect(()=>auditCode(s.file+" ")).toThrow();
+    await expect(encryptOrder(record,record,id(A),s.file,"")).rejects.toThrow();
+    const p=singleOrder(record,record,id(B));
+    for (const q of [{id:flip(p.id,0)},{amount:18},{nonce:2},{fee:0},{from:p.to},{network_domain:"aa".repeat(32)},
+        {signature:[p.signature[0]^1,...p.signature.slice(1)]},{pq_signature:flip(p.pq_signature,0)}]) {
+        expect(checkPaymentSignatures({...p,...q})).toBe(false);
+    }
+    vi.stubEnv("VITE_BOUND_PAYMENT_DOMAIN","00".repeat(32));
+    expect(checkPaymentSignatures(p)).toBe(false);
+    expect(()=>auditCode(s.file)).toThrow();
+    closeAudit(s);
+});
+it("cancels a pending local read when its owner leaves the session",async()=>{
+    pinned();
+    const s=auditSession();
+    const a=await encryptOrder(record,record,id(B),s.file,auditCode(s.file));
+    const p=readOrder(s,a);
+    closeAudit(s);
+    await expect(p).rejects.toThrow();
 });
