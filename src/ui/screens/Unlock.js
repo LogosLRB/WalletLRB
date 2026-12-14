@@ -13,7 +13,7 @@ import * as keystore from "../../keystore/index.js";
 import { KeystoreWrongPasswordError } from "../../keystore/errors.js";
 import { html } from "../htm.js";
 import { setRoute } from "../router.js";
-import { setAppState } from "../state.js";
+import { setAppState, useAppState } from "../state.js";
 import {
     Button,
     Card,
@@ -25,6 +25,7 @@ const MAX_WRONG_BEFORE_COOLDOWN = 5;
 const COOLDOWN_SECONDS = 30;
 
 export function Unlock() {
+    const { newTestnetWallet } = useAppState();
     const [pw, setPw] = useState("");
     const [busy, setBusy] = useState(false);
     const [err, setErr] = useState(null);
@@ -53,7 +54,7 @@ export function Unlock() {
         try {
             const session = await keystore.unlock(pw);
             setPw("");
-            setAppState({ session });
+            setAppState({ session, newTestnetWallet: false });
             setRoute("/dashboard");
         } catch (e) {
             if (e instanceof KeystoreWrongPasswordError) {
@@ -83,6 +84,9 @@ export function Unlock() {
                 <p class="hero-tagline">Resonance Blockchain · Разблокировка</p>
             </header>
             <${Card}>
+                ${newTestnetWallet && html`<p role="status">Кошелёк создан. Введите пароль ещё раз и нажмите
+                    «Разблокировать». При первом входе кошелёк отправит публичную заявку на 100 тестовых LGN.
+                    Дождитесь подтверждения на главном экране.</p>`}
                 <${PasswordField}
                     label="Пароль"
                     value=${pw}

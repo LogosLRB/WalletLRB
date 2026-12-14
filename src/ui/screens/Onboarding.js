@@ -24,6 +24,7 @@ import {
 } from "../../derive.js";
 import { html } from "../htm.js";
 import { setRoute } from "../router.js";
+import { setAppState } from "../state.js";
 import {
     Button,
     Card,
@@ -54,6 +55,8 @@ export function Onboarding() {
         try {
             await keystore.create({ password, mnemonic, register33: step === "create-3" });
             setMnemonic(null);
+            if (import.meta.env?.VITE_LOGOS_TESTNET21 === "1")
+                setAppState({ newTestnetWallet: step === "create-3" });
             setRoute("/unlock");
         } catch (e) {
             if (e instanceof keystore.KeystoreAlreadyExistsError) {
