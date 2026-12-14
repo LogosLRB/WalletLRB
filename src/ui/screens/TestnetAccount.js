@@ -1,3 +1,4 @@
+import { verifyHistory } from "../../history44.js";
 import { WalletUpdate } from "../WalletUpdate.js";
 import { setRoute } from "../router.js";
 import { useEffect, useState } from "preact/hooks";
@@ -48,6 +49,31 @@ function GrantFile({ view, current }) {
             <${Button} kind="secondary" onClick=${() => { if (current()) downloadGrant(confirmed); }}>Сохранить квитанцию выдачи<//>
             <p><a href="/explorer/#local" target="_blank" rel="noopener noreferrer">Проверить квитанцию локально</a></p>`}
     </details>`;
+}
+
+function PaymentHistory({ view, current, row }) {
+    const [busy, checking] = useState(false);
+    const [answer, setAnswer] = useState(null);
+    const status = answer?.row === row ? answer : null;
+    async function check() {
+        if (busy || !current()) return;
+        checking(true);
+        setAnswer(null);
+        let receipt = null;
+        try { receipt = await verifyHistory(view.chain, view.head, view.rid, row, current); }
+        catch { /* Missing evidence does not establish a bad transfer. */ }
+        if (current()) { setAnswer({ row, receipt }); checking(false); }
+    }
+    return html`<div class="history-payment">
+        <p>${row.from === view.rid ? "Отправлено" : "Получено"} ${formatLgn(row.amount)}
+            <br/><a href=${"/explorer/#lookup=" + row.txid}>${shortRid(row.txid, 10, 10)}</a></p>
+        <button type="button" class="signature-check" onClick=${check} disabled=${busy}>
+            ${busy ? "Проверяем…" : "Проверить подписи"}</button>
+        ${status && html`<p role="status">${status.receipt
+            ? "Блок " + row.height + ". Проверены обе подписи отправителя и " + status.receipt.voters.length +
+              " из 4 валидаторов · Ed25519 и ML-DSA-65."
+            : "Подписи не подтверждены. Обновите историю и повторите проверку."}</p>`}
+    </div>`;
 }
 
 // A history entry is an index record. Only a separate node receipt asserts finality.
@@ -143,19 +169,21 @@ export function TestnetAccount({ receive }) {
                 <code class="rid-full">${data.rid}</code>
                 <${CopyPill} text=${data.rid} label="Скопировать адрес" />
                 ${receive && html`<p>Для получения перевода передайте отправителю только публичный адрес.</p>`}
-                <details><summary>Идентификатор сети</summary><code class="rid-full">${data.head.chain_id}</code></details>
+                <details><summary>Сеть и подписи</summary>
+                    <p>Chain ID · идентификатор сети</p><code class="rid-full">${data.head.chain_id}</code>
+                    <p>Домен подписи</p><code class="rid-full">${data.head.payment_network_domain}</code>
+                    <p>Кошелёк подписывает перевод ключами Ed25519 и ML-DSA-65. В блоке видны сумма и оба адреса.</p>
+                </details>
             `}
             ${import.meta.env?.VITE_LOGOS_STEALTH27 === "1" && html`
-                <${Button} kind="secondary" onClick=${() => setRoute("/stealth")}>Разовый адрес · опытный режим<//>
+                <${Button} kind="secondary" onClick=${() => setRoute("/stealth")}>Стелс-RID · разовый адрес<//>
             `}
             <${Button} kind="secondary" disabled=${!!progress} onClick=${reload}>Обновить<//>
         <//>
         ${data && !receive && html`<${Card} title="Последние переводы">
             ${!data.history ? "История временно недоступна." : !data.history.length ? "Переводов пока нет." :
-                data.history.map(row => html`<p key=${row.txid}>
-                    ${row.from === data.rid ? "Отправлено" : "Получено"} ${formatLgn(row.amount)}
-                    <br/><a href=${"/explorer/#lookup=" + row.txid}>${shortRid(row.txid, 10, 10)}</a>
-                </p>`)}
+                data.history.map(row => html`<${PaymentHistory} view=${data} row=${row}
+                    current=${sameAccount} key=${row.txid} />`)}
         <//>`}
     </div>`;
 }

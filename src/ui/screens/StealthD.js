@@ -4,7 +4,8 @@ import { html } from "../htm.js";
 import { Button, Card, CopyPill, Notice, formatLgn } from "../components.js";
 import { getAppState, setAppState, useAppState } from "../state.js";
 import { liveHead37, localStealth37 } from "../../local_stealth37.js";
-import { address27, dispose27, reserve27, invite27, inviteCode27, seal27, open27, scan27, matchReceipt28 } from "../../stealth27.js";
+import { stealthRid } from "../../once44.js";
+import { lastIssued27, address27, dispose27, reserve27, invite27, inviteCode27, seal27, open27, scan27, matchReceipt28 } from "../../stealth27.js";
 import { Send } from "./Send.js";
 
 const integer = (v, min = 1) => {
@@ -30,6 +31,7 @@ export function StealthD() {
     const { chain, session } = useAppState();
     const [net, ready] = useState(null), [error, fail] = useState("");
     const [busy, lock] = useState(false), [index, setIndex] = useState("");
+    const [counter, setCounter] = useState(null);
     const [cursor, setCursor] = useState(""), [ticket, setTicket] = useState(null);
     const [question, setQuestion] = useState(""), [response, setResponse] = useState("");
     const [offer, setOffer] = useState(""), [sealed, setSealed] = useState("");
@@ -50,10 +52,18 @@ export function StealthD() {
     };
     useEffect(() => {
         alive.current = true;
-        ready(null); setReceipt(null); setSpend(null); setPay(""); setTicket(null); setScan(null);
+        ready(null); setCounter(null); setReceipt(null); setSpend(null); setPay(""); setTicket(null); setScan(null);
         setQuestion(""); setResponse(""); setOffer(""); setSealed(""); setIndex(""); setCursor("");
         fail(""); update(""); running.current = false; lock(false);
         if (chain && session) (async () => {
+            const domain = chain.paymentNetworkDomain;
+            // Keep the high-water mark on this device. Absence of the
+            // counter is not evidence that a restored wallet has never issued.
+            lastIssued27(session.secrets, domain).then(n => {
+                if (!valid()) return;
+                setCounter(n);
+                if (n) setCursor(String(n));
+            }).catch(() => { if (valid()) setCounter(-1); });
             if (session.stealthOnly35) {
                 const pins = localStealth37(chain, session.secrets);
                 if (!valid()) return;
@@ -79,20 +89,23 @@ export function StealthD() {
         catch (e) { if (valid()) fail(e.message || "Операция не завершена."); }
         finally { if (valid()) { running.current = false; lock(false); update(""); } }
     };
-    const issue = run(async () => {
+    const issueAddress = async (quick) => {
         const after = integer(cursor, 0);
+        if (quick && question) throw Error("Завершите или очистите обмен в дополнительных настройках.");
         const code = question ? inviteCode27(question, domain) : null;
         setTicket(null); setResponse("");
         const i = await reserve27(session.secrets, domain, after);
         if (!valid()) return;
-        setCursor(String(i));
+        setCursor(String(i)); setCounter(i);
         const address = address27(session.secrets, domain, i);
         const result = code ? await seal27(session.secrets, domain, i, question) : "";
         if (valid()) {
-            setIndex(String(i)); setTicket({ index:i, address, code });
+            setIndex(String(i)); setTicket({ index:i, address, code, quick });
             setResponse(result); setQuestion("");
         }
-    });
+    };
+    const issue = run(() => issueAddress(false));
+    const quickIssue = run(() => issueAddress(true));
     const restore = run(() => {
         const i = integer(index);
         setTicket({ index:i, address:address27(session.secrets,domain,i) });
@@ -186,11 +199,38 @@ export function StealthD() {
         <${Send} single=${spend} initialRecipient=${pay} />
     </div>`;
     return html`<div class="screen">
+        <${Card} title="Стелс-RID">
+            <p>Получатель создаёт один RID на каждый перевод. Отправитель вставляет его в обычную форму, указывает сумму и подтверждает.</p>
+            <p>В блоке видны отправитель, разовый адрес, сумма и время. Разовый счёт имеет отдельный баланс.</p>
+            ${counter === null && html`<p role="status">Проверяем нумерацию на этом устройстве…</p>`}
+            ${counter === -1 && html`<${Notice} kind="error">Хранилище недоступно. Новый адрес не создан.<//>`}
+            ${counter === 0 && !cursor && html`
+                <p>На этом устройстве нет истории выдачи. Если уже получали разовый адрес, укажите последний номер в дополнительных настройках. Выдавайте адреса только на одном устройстве.</p>
+                <${Button} disabled=${busy} kind="secondary" onClick=${() => setCursor("0")}>Впервые на этом кошельке<//>`}
+            ${counter !== null && counter >= 0 && cursor && html`
+                <${Button} disabled=${busy || !!question} onClick=${quickIssue}>Создать стелс-RID<//>`}
+            ${ticket?.quick && html`
+                <code class="rid-full" data-once="rid">${stealthRid(ticket.address,domain)}</code>
+                <${CopyPill} key=${ticket.index} text=${stealthRid(ticket.address,domain)} label="Скопировать стелс-RID" />
+                <p>Сохраните номер ${ticket.index} для восстановления. Передайте только RID по доверенному каналу. Сверяйте его целиком.</p>
+                <details><summary>Разовый адрес в блоке</summary><code class="rid-full">${ticket.address}</code></details>
+                <p>При открытии счёта узел увидит запрос баланса этого адреса.</p>
+                <${Button} disabled=${busy} kind="secondary" onClick=${openAccount}>Открыть разовый счёт<//>`}
+            ${counter > 0 && !ticket && html`<p>Сохраните последний номер ${counter} для восстановления. Выдавайте адреса с одного устройства.</p>
+                <${Button} disabled=${busy} kind="secondary" onClick=${run(() => {
+                    setIndex(String(counter));
+                    setTicket({ index:counter, address:address27(session.secrets,domain,counter), previous:true });
+                })}>Показать последний счёт · № ${counter}<//>`}
+            ${ticket?.previous && html`<p>Счёт № ${ticket.index}. Запрос баланса будет виден узлу.</p>
+                <${Button} disabled=${busy} kind="secondary" onClick=${openAccount}>Открыть разовый счёт<//>`}
+            ${error && html`<${Notice} kind="error">${error}<//>`}
+        <//>
+        <details class="once-more">
+        <summary>Дополнительно · обмен, восстановление и квитанции</summary>
         <${Card} title="Разовый адрес">${warn}
             ${net.local && html`<p>Локальный режим. Выдача и восстановление адреса, обмен реквизитами
                 и проверка файла проходят без запросов к API. Поиск по сети, открытие счёта для отправки
                 и переход на основной счёт требуют подключения. Переводы в блокчейне публичны.</p>`}
-            ${error && html`<${Notice} kind="error">${error}<//>`}
             <p>Получатель создаёт адрес. Для зашифрованного обмена отправитель сначала создаёт запрос ниже.
             Сверьте код запроса отдельно. Передавайте длинные сообщения целиком.</p>
             <p>Используйте одно устройство для выдачи номеров. Храните последний выданный номер отдельно,
@@ -198,7 +238,7 @@ export function StealthD() {
             ${input("Последний выданный номер (0 только для нового кошелька)", cursor, setCursor, busy)}
             ${message("Запрос отправителя (по желанию)", question, setQuestion, busy)}
             <${Button} disabled=${busy || !cursor} onClick=${issue}>Выдать новый адрес<//>
-            ${ticket && html`<p>Разовый адрес № ${ticket.index}</p>
+            ${ticket && !ticket.quick && !ticket.previous && html`<p>Разовый адрес № ${ticket.index}</p>
                 ${ticket.code && html`<p>Код запроса <code class="rid-full">${ticket.code}</code></p>`}
                 <code class="rid-full" data-once="address">${ticket.address}</code>
                 ${response ? message("Зашифрованный ответ",response,null,false) :
@@ -247,5 +287,6 @@ export function StealthD() {
                     <code class="rid-full">${r.txid}</code>
                     <${Button} kind="secondary" onClick=${()=>saveReceipt(r)}>Сохранить квитанцию<//></p>`)}`}
         <//>
+        </details>
     </div>`;
 }

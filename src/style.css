@@ -1313,3 +1313,11 @@ body.theme-light .bottom-nav { background: rgba(255, 255, 255, 0.85); }
 .payment-contact { margin: 0 0 var(--sp-3); }
 .payment-contact > summary { cursor: pointer; color: var(--muted); font-size: .9rem; }
 .payment-contact[open] > summary { margin-bottom: var(--sp-2); }
+
+.history-payment { padding-block: .7rem; border-top: 1px solid currentColor; }
+.history-payment p { margin: .25rem 0; overflow-wrap: anywhere; }
+.signature-check {
+    background: transparent; padding: .5rem 0; color: inherit; border: 0;
+    font: inherit; font-size: .9rem; text-decoration: underline; cursor: pointer;
+}
+.once-more > summary { cursor: pointer; padding: 1rem 0; }

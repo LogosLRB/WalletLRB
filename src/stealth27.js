@@ -40,7 +40,9 @@ export function address27(root,d,i){
 }
 // Only a counter keyed by wallet+network is persisted. IDB serializes writers in different tabs.
 // A new browser must recover the former high-water mark or select a fresh range.
-export async function reserve27(root,domain,after=0) {
+export const lastIssued27 = (root, domain) => counter27(root, domain, 0, true);
+export const reserve27 = (root, domain, after=0) => counter27(root, domain, after, false);
+async function counter27(root,domain,after,readOnly) {
     requireOK(Number.isSafeInteger(after)&&after>=0&&after<0x7fffffff);
     const id=bytesToHex(sha256(concatBytes(label("local-counter"),salt(domain),root.ed25519Pub,root.mlDsaPk)));
     return new Promise((ok,fail)=>{
@@ -50,7 +52,7 @@ export async function reserve27(root,domain,after=0) {
       req.onsuccess=()=>{
         const db=req.result;
         try{
-          const tx=db.transaction("counters","readwrite",{durability:"strict"});
+          const tx=db.transaction("counters",readOnly ? "readonly" : "readwrite",{durability:"strict"});
           const store=tx.objectStore("counters"),old=store.get(id);
           let index;
           tx.oncomplete=()=>{db.close();ok(index)};
@@ -58,6 +60,7 @@ export async function reserve27(root,domain,after=0) {
           old.onsuccess=()=>{
             const n=old.result??0;
             if(!Number.isSafeInteger(n)||n<0||n>=0x7fffffff){tx.abort();return}
+            if (readOnly) { index=n; return; }
             index=Math.max(n,after)+1;
             store.put(index,id);
           };
