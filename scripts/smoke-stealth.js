@@ -52,7 +52,7 @@ import { blake3 } from "@noble/hashes/blake3";
 import * as mlKem from "../src/crypto/ml_kem.js";
 import { ChainClient } from "../src/rpc.js";
 import { publishStealthIdentity } from "../src/registry_flow.js";
-import { sendStealthValue } from "../src/stealth_send.js";
+import { sendLegacyRegistryValue } from "../src/legacy_registry_send.js";
 import { scanFromHeight } from "../src/stealth_scan.js";
 
 // ─── config ─────────────────────────────────────────────────────
@@ -257,7 +257,7 @@ async function main() {
         const headPre = await chain.head();
         console.log(`[3] Alice -> Bob stealth send 1000 micro @ start_h=${headPre.height}`);
         const sendStart = Date.now();
-        const sent = await sendStealthValue(chain, alice, {
+        const sent = await sendLegacyRegistryValue(chain, alice, {
             recipient_rid: bob.rid,
             amount: 1000,
         });
@@ -304,7 +304,7 @@ async function main() {
         // 5. Bonus: Alice → Alice (self-send, Stealth mode receiver).
         console.log("[5] Alice -> Alice (self-send) stealth value 333 micro");
         const headPre2 = await chain.head();
-        const selfSent = await sendStealthValue(chain, alice, {
+        const selfSent = await sendLegacyRegistryValue(chain, alice, {
             recipient_rid: alice.rid,
             amount: 333,
         });

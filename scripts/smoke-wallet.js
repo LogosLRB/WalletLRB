@@ -51,7 +51,7 @@ import {
     validateMnemonic,
 } from "../src/derive.js";
 import { publishStealthIdentity } from "../src/registry_flow.js";
-import { sendStealthValue } from "../src/stealth_send.js";
+import { sendLegacyRegistryValue } from "../src/legacy_registry_send.js";
 import { scanFromHeight } from "../src/stealth_scan.js";
 import { createScanService } from "../src/scan_service.js";
 import { buildTx, signTx, txToWireJson } from "../src/tx.js";
@@ -318,7 +318,7 @@ async function main() {
 
         logStep(7, "stealth send Alice -> Bob 1234 micro");
         const headPre = await chain.head();
-        const sent = await sendStealthValue(chain, {
+        const sent = await sendLegacyRegistryValue(chain, {
             ed25519Seed: alice.ed25519Seed,
             ed25519Pub: alice.ed25519Pub,
             mlDsaSk: alice.mlDsaSk,

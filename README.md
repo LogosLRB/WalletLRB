@@ -1,5 +1,14 @@
 # LOGOS Wallet + Messenger
 
+## Testnet D payments
+
+[Open the current test wallet](https://lrb.agialgebra.com/wallet/). Use the same browser profile to keep local data. Paste the recipient-issued `lrbs1_` code in the regular Send field, enter the amount and review once. Never send to a legacy address as an intermediate step.
+
+On Testnet D, both kinds of payment spend the funded `lrbpq2_` account and submit to `/submit_tx_full`. The client checks the pinned network, computes the next nonce and verifies Ed25519 and ML-DSA-65 locally. A one-time code identifies a separate committed destination. Amounts, sender and one-time destination remain public. A code is not proof of the recipient’s identity.
+
+Developers should use `src/stealth_send.js` with a pinned client and the recipient-issued code. The older registry sender and its smoke scripts are for legacy environments only. Never paste secrets into a command, website or issue report. Testnet D release builds must set the network, endpoint and domain pins and the two Testnet feature flags. The default development build does not provide production pins.
+
+
 Post-quantum wallet for the LOGOS LRB blockchain, with an **integrated end-to-end encrypted messenger**.
 
 - 🔐 **Hybrid PQ crypto** — Ed25519 + ML-DSA-65 signatures, X25519 + ML-KEM-768 KEM, AES-256-GCM

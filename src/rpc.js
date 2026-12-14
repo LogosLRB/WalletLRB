@@ -233,7 +233,7 @@ export class ChainClient {
     /**
      * POST /submit_tx_full — flat Tx → { ok, txid?, info }.
      * Sprint S0.2 endpoint. Same flat-body convention as `/registry/publish`.
-     * Used by the S1c `sendStealthValue` flow.
+     * Testnet D uses this for both committed and recipient-issued destinations.
      */
     async submitTxFull(txWire) {
         return await this.#postJson("/submit_tx_full", txWire);

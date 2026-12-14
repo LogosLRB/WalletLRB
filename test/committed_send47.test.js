@@ -1,0 +1,65 @@
+import "fake-indexeddb/auto";
+import { expect, it, vi, afterEach } from "vitest";
+import { generateMnemonic, secretsFromMnemonic } from "../src/derive.js";
+import { committedPaymentRid, ridFromEd25519Pub } from "../src/tx.js";
+import { address27 } from "../src/stealth27.js";
+import { stealthRid } from "../src/once44.js";
+import { checkSignedPayment } from "../src/payment_policy.js";
+import { computeTxId } from "../src/canonical.js";
+import { sendStealthValue, sendCommittedValue } from "../src/stealth_send.js";
+import { sendLegacyRegistryValue } from "../src/legacy_registry_send.js";
+
+const sender = secretsFromMnemonic(generateMnemonic()), receiver = secretsFromMnemonic(generateMnemonic());
+const domain = "ec".repeat(32), id = "logos-lrb21-test-" + "aa".repeat(16);
+const from = committedPaymentRid(sender.ed25519Pub, sender.mlDsaPk);
+const address = i => address27(receiver, domain, i);
+const params = i => ({ recipient_rid: stealthRid(address(i), domain), amount: 1000000 });
+afterEach(() => vi.unstubAllEnvs());
+function rpc() {
+    vi.stubEnv("VITE_LOGOS_TESTNET21", "1");
+    vi.stubEnv("VITE_BOUND_PAYMENT_CHAIN_ID", id);
+    vi.stubEnv("VITE_BOUND_PAYMENT_DOMAIN", domain);
+    const head = { chain_id:id, committed_payment_addresses:true, payment_network_domain:domain,
+        testnet:true, synthetic_only:true, threshold:3, operations:["hybrid_payment"],
+        height:20, signed_blocks:20, finalized:20 };
+    return { paymentNetworkDomain:domain, head:vi.fn(async () => head),
+        balance:vi.fn(async rid => ({ rid, nonce:4, balance:100000000 })),
+        submitTxFull:vi.fn(async body => ({ ok:true, txid:computeTxId({ ...body, pq_public_key:sender.mlDsaPk }) })),
+        registryGet:vi.fn(), submitTx:vi.fn() };
+}
+it("sends a recipient-issued RID from the funded committed account with both verified signatures", async () => {
+    const chain = rpc(), options = params(1);
+    const result = await sendStealthValue(chain, sender, options);
+    expect(result.stealth_rid).toBe(address(1));
+    expect(chain.balance).toHaveBeenCalledWith(from);
+    expect(chain.balance).not.toHaveBeenCalledWith(ridFromEd25519Pub(sender.ed25519Pub));
+    const body = chain.submitTxFull.mock.calls[0][0];
+    checkSignedPayment(body, { from, to:address(1), amount:options.amount, nonce:5, fee:783 }, domain);
+    expect(body.stealth_meta ?? null).toBeNull();
+    expect(JSON.stringify(body)).not.toContain("lrbs1_");
+    expect(chain.registryGet).not.toHaveBeenCalled();
+    expect(chain.submitTx).not.toHaveBeenCalled();
+    await expect(sendStealthValue(chain, sender, options)).rejects.toThrow();
+    expect(chain.submitTxFull).toHaveBeenCalledTimes(1);
+});
+it("never falls back to legacy addresses, registry or another network", async () => {
+    const chain = rpc(), opts = params(2);
+    for (const bad of [{to:address(3)}, {recipient_rid:from}, {hybrid:false},
+        {from:ridFromEd25519Pub(sender.ed25519Pub)}, {fee:1}, {confirmedDomain:"00".repeat(32)}]) {
+        await expect(sendStealthValue(chain, sender, { ...opts, ...bad })).rejects.toThrow();
+    }
+    await expect(sendLegacyRegistryValue(chain, sender, opts)).rejects.toThrow();
+    await expect(sendStealthValue(chain, {...sender,mlDsaSk:null}, opts)).rejects.toThrow();
+    (await chain.head()).chain_id += "0";
+    await expect(sendStealthValue(chain, sender, opts)).rejects.toThrow();
+    expect(chain.submitTxFull).not.toHaveBeenCalled();
+    expect(chain.registryGet).not.toHaveBeenCalled();
+});
+it("blocks an ambiguous retry and checks the ordinary path's txid", async () => {
+    const chain = rpc(), opts=params(4);
+    chain.submitTxFull.mockResolvedValue({ok:true, txid:"00".repeat(32)});
+    await expect(sendStealthValue(chain, sender, opts)).rejects.toMatchObject({wrongId:true});
+    await expect(sendStealthValue(chain, sender, opts)).rejects.toThrow();
+    expect(chain.submitTxFull).toHaveBeenCalledTimes(1);
+    await expect(sendCommittedValue(chain, sender, { from, to:address(5), amount:120, confirmedDomain:domain })).rejects.toMatchObject({wrongId:true});
+});

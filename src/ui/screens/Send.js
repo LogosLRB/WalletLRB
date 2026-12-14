@@ -1,35 +1,18 @@
 import { asU64 } from "../../uint.js";
-// Send screen.
-//
-// Two paths from the same form:
-//   * Stealth OFF (default) — transparent value Tx via /submit_tx.
-//     Body shape matches v559's lgn_send.js exactly: flat hex-keyed
-//     `{from, to, amount, nonce, fee, memo, sig_hex, pq_pk_hex,
-//     pq_sig_hex}`. Hybrid Ed25519 + ML-DSA-65 is always on (matches
-//     v559's default-ON PQ toggle).
-//   * Stealth ON  — uses sendStealthValue() via /submit_tx_full
-//     (the only path that takes stealth_meta on the wire).
-//
-// Fee tier picker mirrors v559's `lgn_send.js` UI: three radio
-// options with phi-derived priority. Defaults to "standard" (783 µ-LGN),
-// which the chain treats as base-fee.
-//
-// On success: TxidResultCard with copy-to-clipboard + Open-in-Explorer
-// link, mirroring v559's `#txidResult` block.
-
+// Testnet D resolves recipient-issued lrbs1_ locally. Both paths use lrbpq2_.
 import { useEffect, useRef, useState } from "preact/hooks";
 
 import { html } from "../htm.js";
 import { getAppState, setAppState, useAppState } from "../state.js";
 import { ridFromSession } from "../app.js";
-import { readStealthRid, reserveSend44 } from "../../once44.js";
+import { readStealthRid } from "../../once44.js";
 import { account27, dispose27 } from "../../stealth27.js";
 import * as walletStore from "../../wallet_store.js";
-import { sendStealthValue, RecipientNotRegisteredError } from "../../stealth_send.js";
+import { sendStealthValue, sendCommittedValue } from "../../stealth_send.js";
 import { confirmedByHeight35 } from "../../height_receipt35.js";
 import { checkReleaseReceipt } from "../../round_finality.js";
-import { computeTxId } from "../../canonical.js";
-import { protectedAccount, signPinnedPayment, paymentReceipt, paymentFailure } from "../../payment_policy.js";
+import { sendLegacyRegistryValue, RecipientNotRegisteredError } from "../../legacy_registry_send.js";
+import { protectedAccount, paymentReceipt, paymentFailure } from "../../payment_policy.js";
 import { committedAddressPrefix, hybridPaymentRid, signLgnTransferV559 } from "../../tx.js";
 import { FEE_TIERS, DEFAULT_FEE_TIER, feeForTier, transferDebit, transferableBalance, deferredFeeFromRefusal } from "../../fees.js";
 import {
@@ -309,32 +292,37 @@ export function Send({ single = null, initialRecipient = "" } = {}) {
             }
             const senderSecrets = temporary ?? app.session.secrets;
             let txid;
-            if (stealth) {
-                // Stealth path stays on /submit_tx_full (sendStealthValue
-                // builds the full Tx with stealth_meta).
-                const result = await sendStealthValue(app.chain, senderSecrets, {
-                    recipient_rid: recipientTrim,
-                    amount,
-                    fee: feeMicro,
-                    hybrid: true,
-                });
-                txid = result.txid;
-            } else {
-                txid = await sendTransparentV559Compat({
-                    chain: app.chain,
-                    senderSecrets,
+            if (committed) {
+                const payment = {
                     confirmedDomain: account.domain,
-                    beforeDispatch: oneRid ? () => reserveSend44(senderSecrets, account.domain, recipientTrim) : null,
+                    from: fromRid, to: recipientTrim, amount, fee: feeMicro,
+                    checkFunds: requireFunds,
+                    stillCurrent: () => mounted.current && getAppState().session === app.session &&
+                        !app.session.locked && getAppState().chain === app.chain,
                     onDispatch: testnet21 ? (id,head) => {
                         submitted = { id, domain:account.domain, chain:app.chain, owner, once, height:head.finalized,
                             chainId:head.chain_id, from:fromRid, to:recipientTrim, amount:Number(amount) };
                     } : null,
-                    stillCurrent: () => mounted.current && getAppState().session === app.session && getAppState().chain === app.chain,
-                    from: fromRid,
-                    to: recipientTrim,
-                    amount,
-                    fee: feeMicro,
-                });
+                };
+                txid = oneRid
+                    ? (await sendStealthValue(app.chain, senderSecrets, { ...payment, recipient_rid: oneRid.raw })).txid
+                    : await sendCommittedValue(app.chain, senderSecrets, payment);
+            } else if (import.meta.env?.VITE_LOGOS_TESTNET21 === "1") {
+                throw Error("Для Testnet D требуется счёт lrbpq2.");
+            } else if (stealth) {
+                txid = (await sendLegacyRegistryValue(app.chain, senderSecrets, {
+                    recipient_rid: recipientTrim, amount, fee: feeMicro, hybrid: true,
+                })).txid;
+            } else {
+                const balance = await app.chain.balance(fromRid);
+                if (!mounted.current || getAppState().session !== app.session || getAppState().chain !== app.chain ||
+                    balance.rid !== fromRid) throw Error("Счёт изменился. Подтвердите перевод заново.");
+                const resp = await app.chain.submitTx(signLgnTransferV559({
+                    from: fromRid, to: recipientTrim, amount, fee: feeMicro, nonce: asU64(balance.nonce) + 1n,
+                    ...senderSecrets,
+                }));
+                if (!resp?.ok) throw Object.assign(Error("Перевод отклонён."), { body: resp });
+                txid = resp.txid;
             }
             if (getAppState().session !== app.session || getAppState().chain !== app.chain) return;
             setTicket(submitted ?? { id: txid, chain: app.chain, owner, domain: !stealth && committed ? account.domain : null });
@@ -384,7 +372,7 @@ export function Send({ single = null, initialRecipient = "" } = {}) {
             if (offer !== null) {
                 setDeferredOffer({ rid: fromRid, fee: offer });
                 setErr("Узел занят. Можно подождать или выбрать комиссию отложенной очереди и подписать перевод заново.");
-            } else if (e instanceof RecipientNotRegisteredError) {
+            } else if (!testnet21 && e instanceof RecipientNotRegisteredError) {
                 setErr(
                     "Ошибка: получатель не опубликовал stealth-identity. Отправьте обычным переводом или попросите получателя зарегистрироваться.",
                 );
@@ -598,63 +586,6 @@ export function Send({ single = null, initialRecipient = "" } = {}) {
         <//>` : null}
 
     </div>`;
-}
-
-/**
- * Transparent LGN transfer via v559's `/submit_tx` shape. Hybrid
- * Ed25519+ML-DSA-65 always on (matches v559's default-ON PQ toggle).
- *
- * Fetches fresh nonce from `/balance/{rid}` (committed nonce + 1),
- * signs the v1 canonical bytes, and POSTs the flat-hex body. Returns
- * the chain's `txid` on success; throws on any non-2xx or `ok=false`.
- */
-async function sendTransparentV559Compat({
-    chain,
-    senderSecrets,
-    confirmedDomain,
-    beforeDispatch,
-    onDispatch,
-    stillCurrent,
-    from,
-    to,
-    amount,
-    fee,
-}) {
-    const committedSender = from.startsWith(committedAddressPrefix);
-    const head = committedSender ? await chain.head() : null;
-    if (committedSender) {
-        const profile = protectedAccount(head, chain.paymentNetworkDomain, senderSecrets);
-        if (!stillCurrent() || profile.address !== from || profile.domain !== confirmedDomain)
-            throw new Error(profile.error ?? "Счёт или сеть изменились. Подтвердите перевод заново.");
-    }
-    const balance = await chain.balance(from);
-    if (!stillCurrent() || balance.rid !== from) throw new Error("Счёт изменился. Подтвердите перевод заново.");
-    if (committedSender) requireFunds(balance.balance, amount, fee);
-    const fields = { from, to, amount, fee, nonce: asU64(balance.nonce) + 1n };
-    const body = committedSender
-        ? signPinnedPayment(head, chain.paymentNetworkDomain, senderSecrets, fields, confirmedDomain)
-        : signLgnTransferV559({ ...fields, ...senderSecrets });
-
-    const expected = committedSender ? computeTxId({ ...body, pq_public_key: senderSecrets.mlDsaPk }) : null;
-    if (beforeDispatch) {
-        await beforeDispatch();
-        if (!stillCurrent()) throw new Error("Сеанс изменился. Отправка отменена.");
-    }
-    if (committedSender && onDispatch) onDispatch(expected, head);
-    const resp = committedSender ? await chain.submitTxFull(body) : await chain.submitTx(body);
-    if (!resp?.ok) {
-        const msg = resp?.info ?? "(no info)";
-        const err = new Error(`/submit_tx refused: ${msg}`);
-        err.body = resp;
-        err.refused = resp?.ok === false;
-        throw err;
-    }
-    if (committedSender && expected !== resp.txid) {
-        const err = new Error("Идентификатор ответа не совпал. Проверьте историю перед повторной отправкой.");
-        err.wrongId = true;
-        throw err;
-    }
-    return resp.txid;
 }
 
 function requireFunds(balance, amount, fee) {

@@ -17,6 +17,19 @@ function sriHash(buf) {
     return "sha384-" + h;
 }
 
+// Fail the release if the registry transfer builder from older networks
+// leaks back into the single-file Testnet D client.
+if (process.env.VITE_LOGOS_TESTNET21 === "1") {
+    const app = readFileSync(join(DIST, "app.js"), "utf8");
+    for (const marker of ["generateStealthOutput failed:", "senderSecrets.ed25519Seed required",
+            "hybrid=true requires mlDsaPk", "has not published a StealthIdentity"]) {
+        if (app.includes(marker)) throw Error("Legacy registry sender present in Testnet D");
+    }
+    for (const marker of [WALLET_RELEASE, "network_domain", "ed_pk_hex", "pq_sig_hex", "lrbs1_", "lrbpq2_"]) {
+        if (!app.includes(marker)) throw Error("Missing Testnet D release field " + marker);
+    }
+}
+
 const indexPath = join(DIST, "index.html");
 let html = readFileSync(indexPath, "utf-8");
 
