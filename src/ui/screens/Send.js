@@ -198,13 +198,14 @@ export function Send({ single = null, initialRecipient = "" } = {}) {
         : [])] : [];
     const anonMax = anonReady ? anonymousMax504(anon.view.notes, anon.fee ?? 0) : 0;
     const job = shielded504 ? anon.job : null;
-    // The open balance changes only when a public deposit (top-up) was sent: read it again then, once per job.
-    // After a fully anonymous payment no account request is made (it would link the payment to the address by time).
+    // The open balance changes only when a public deposit (top-up) was sent: read it again then, once per job, right
+    // after the top-up step (before the random delay of the anonymous step). After a fully anonymous payment, or at
+    // the completion of the anonymous step, no account request is made (it would link the payment to the address).
     useEffect(() => {
         if (!refreshAfterJob504(job) || refreshed504.has(job.id)) return;
         refreshed504.add(job.id);
         setHybridBalance(null); setAppState({ head: null }); reload(i => i + 1);
-    }, [job?.id, job?.running, job?.depositSent]);
+    }, [job?.id, job?.running, job?.depositSent, job?.topUpDone]);
 
     async function submitAnonymous() {
         if (active.current || job?.running) return;

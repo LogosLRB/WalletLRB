@@ -6,7 +6,9 @@ import { Button, Card, CopyPill, Notice, formatLgn } from "../components.js";
 import { FEE_STANDARD } from "../../fees.js";
 import { Connection504 } from "../Connection504.js";
 import { setAnonView504 } from "../anon504.js";
-import { one504, reconcile504, spendable504, depositAction504 } from "../../anon504_run.js";
+import {
+    one504, reconcile504, spendable504, depositAction504, due504, payDeposit504, adopt504, scope504, unresolved504, UNRESOLVED504,
+} from "../../anon504_run.js";
 import { getAppState, useAppState } from "../state.js";
 import { setRoute } from "../router.js";
 import { confirmAction } from "../verify.js";
@@ -17,26 +19,13 @@ import { address27 } from "../../stealth27.js";
 import { Send } from "./Send.js";
 import {
     shieldWarnings50, exitWarnings50, randomDelay50, wait50, connection50, wasmAvailable50, MIN_OPS50, plural50,
-    freshExit50, reserveExit50, recoverExits50, exitNumber50,
+    freshExit50, reserveExit50, recoverExits50, exitNumber50, exits50, keepExit50,
 } from "../../privacy50.js";
 import {
     MAX50, keys50, dispose50, scan50, prepareShield50, fee50, buildable50,
     prepareMerge50, prepareUnshield50, submit50, settle50, pending50, forget50, mark50, selectNotes50,
 } from "../../shielded50.js";
 
-// Exits to the wallet's own single-use accounts (public data and a local index only).
-const EXITS = "logos-shielded50-exits";
-export function exits50(domain) {
-    try { return JSON.parse(localStorage.getItem(EXITS) || "[]").filter(e => e?.domain === domain && Number.isSafeInteger(e.index)); }
-    catch { return []; }
-}
-function keepExit50(row) {
-    let all = [];
-    try { all = JSON.parse(localStorage.getItem(EXITS) || "[]"); } catch { all = []; }
-    all = all.filter(e => !(e?.domain === row.domain && e?.index === row.index));
-    all.push(row);
-    localStorage.setItem(EXITS, JSON.stringify(all.slice(-64)));
-}
 const listOf = items => html`<ul>${items.map((t, i) => html`<li key=${i}>${t}</li>`)}</ul>`;
 const OPS = ["операция", "операции", "операций"];
 const CLASSICAL = conn => conn?.pq === false
@@ -77,11 +66,13 @@ export function Shielded() {
         say("Читаем анонимный пул и ищем свои поступления…");
         const v = await scan50(chain, k, (n, total) => valid() && say(`Читаем анонимный пул: ${n} из ${total}`));
         if (!valid()) return;
-        const r = reconcile504(k.domain, v);
-        if (r.conflicts.some(p => p.sent)) fail("Отправленная операция не выполнена: её части баланса потрачены другой операцией.");
+        const scope = await adopt504(k);
+        if (!valid()) return;
+        const r = reconcile504(scope, v);
+        if (r.conflicts.some(p => p.sent || p.legacy)) fail("Отправленная операция не выполнена: её части баланса потрачены другой операцией.");
         setView(v);
-        setAnonView504(v);
-        setPending(pending50(k.domain));
+        setAnonView504(v, r);
+        setPending(pending50(scope));
         setExits(exits50(k.domain));
         say("");
     }
@@ -113,12 +104,15 @@ export function Shielded() {
         };
     }, [session, chain]);
 
-    // v50.4 (one504): optional delay first -> fresh scan without kept parts -> build -> keep locally -> session check ->
-    // node verifies -> (shield: pay deposit, dispatch recorded) -> inclusion -> checked against the chain.
-    async function run(title, fields, kind, prepare, warnings = [], after = null) {
+    // v50.4 (one504): optional delay first -> fresh scan without kept parts (no new outgoing payment while an earlier
+    // one is unresolved) -> build -> keep locally -> session check -> node verifies -> (shield: pay deposit once,
+    // dispatch recorded) -> inclusion -> checked against the chain. The verified view of the executor is installed
+    // at once; no second scan can turn a completed operation into an error.
+    async function run(title, fields, kind, prepare, warnings = [], after = null, extra = {}) {
         if (busy || !valid() || !keys.current || !view) return;
         const why = buildable50(view);
         if (why) { fail(why); return; }
+        if (kind !== "shield" && kind !== "merge" && unresolved504(scope504(keys.current)).length) { fail(UNRESOLVED504); return; }
         const warn = [...warnings, ...CLASSICAL(conn)];
         const base = "Доказательство строится в браузере, ключи не покидают устройство." +
             (delayOn ? " Операция будет подготовлена и отправлена в случайный момент через 1–15 минут, не закрывайте вкладку." : "");
@@ -128,59 +122,85 @@ export function Shielded() {
         if (!await confirmAction({ kind: title, fields, note, noteKind: warn.length ? "warn" : "info",
             confirmLabel: warn.length ? "Понимаю, отправить" : undefined })) return;
         lock(true); fail("");
+        const k = keys.current, scope = scope504(k);
         try {
-            const r = await one504({ chain, keys: keys.current, kind, build: prepare, delay: delayOn, stillCurrent: valid,
+            const r = await one504({ chain, keys: k, kind, build: prepare, delay: delayOn, stillCurrent: valid, extra,
                 say: t => valid() && say(t[0].toUpperCase() + t.slice(1)),
                 pay: (deposit, amount, { onDispatch }) => sendCommittedValue(chain, session.secrets, {
                     confirmedDomain: net.domain, from: net.own, to: deposit, amount, fee: FEE_STANDARD, stillCurrent: valid, onDispatch,
                 }) });
+            if (!valid()) return;
+            setView(r.view);
+            setAnonView504(r.view);
             if (after) after(r.height);
-            await rescan();
             setShieldAmount(""); setOutAmount("");
+            say(`Готово: операция в блоке ${r.height}.`);
         } catch (e) {
             if (valid()) {
                 fail((e?.message ?? "Операция не выполнена.") +
                     (e?.outcome === "unknown" ? " Не повторяйте операцию: проверьте позже кнопкой «Обновить»." : ""));
-                say(""); setPending(pending50(net.domain));
+                say("");
+                if (e?.view) { setView(e.view); setAnonView504(e.view); }
             }
         } finally {
-            if (alive.current) lock(false);
+            if (alive.current) { lock(false); setPending(pending50(scope)); setExits(exits50(net.domain)); }
         }
     }
 
-    // A kept operation: the same operation is sent again (it cannot be paid twice: same nullifiers); an unfunded
-    // shield gets its deposit only after a separate confirmation, and never a second time once a payment left.
+    // A kept operation: the same operation is sent again (it cannot be paid twice: same nullifiers). An unfunded
+    // shield gets its deposit only after a separate confirmation, at most once across tabs (payDeposit504); for a
+    // shield kept by v50.3 the wallet first looks for the payment in the open account's history.
     async function retry(p) {
-        if (busy || !valid()) return;
+        if (busy || !valid() || !keys.current) return;
+        const k = keys.current, scope = scope504(k), nf = p.op.nf[0];
         lock(true); fail("");
         try {
-            mark50(net.domain, p.op.nf[0], { sent: true });
+            const rec = pending50(scope).find(x => x.op.nf[0] === nf);
+            if (!rec) { say("Эта операция уже обработана."); return; }
+            if (!valid()) return;
+            mark50(scope, nf, { sent: true });
             let answer;
-            try { answer = await submit50(chain, p); }
+            try { answer = await submit50(chain, rec); }
             catch (e) {
-                if (e?.outcome === "rejected") { forget50(net.domain, p.op.nf[0]); setPending(pending50(net.domain)); }
+                if (e?.outcome === "rejected") forget50(scope, nf);
                 throw e;
             }
-            const action = depositAction504(p, answer);
+            let action = depositAction504(rec, answer);
+            if (action === "unknown") {
+                const rows = await chain.history(net.own, { limit: 100 }).catch(() => null);
+                if (!Array.isArray(rows)) throw new Error("Не удалось проверить историю открытого счёта. Повторите позже.");
+                action = rows.some(row => row?.from === net.own && row?.to === rec.deposit) ? "wait" : "legacy";
+            }
             if (action === "wait") {
-                say(`Пополнение уже оплачено (платёж ${p.depositTx.slice(0, 12)}…), но ещё не поступило. Проверьте позже; второй раз платить не нужно.`);
+                say("Пополнение уже оплачено, платёж ещё не поступил. Проверьте позже; второй раз платить не нужно.");
                 return;
             }
-            if (action === "pay") {
-                const due = BigInt(p.op.pub_in) - BigInt(answer.deposit_balance ?? "0");
+            if (action === "pay" || action === "legacy") {
+                const due = due504(rec.op, answer);
                 if (!await confirmAction({ kind: "Оплатить пополнение", fields: [
                     { label: "Сумма", value: formatLgn(String(due)) }, { label: "Комиссия", value: formatLgn(String(FEE_STANDARD)) },
-                    { label: "Адрес депозита", value: p.deposit, mono: true }],
-                    note: "Пополнение подготовлено, но не оплачено. Платёж уйдёт с открытого баланса и будет виден всем.",
-                    noteKind: "info", confirmLabel: "Оплатить" })) return;
-                await sendCommittedValue(chain, session.secrets, { confirmedDomain: net.domain, from: net.own, to: p.deposit,
-                    amount: due, fee: FEE_STANDARD, stillCurrent: valid, onDispatch: id => mark50(net.domain, p.op.nf[0], { depositTx: id }) });
+                    { label: "Адрес депозита", value: rec.deposit, mono: true }],
+                    note: action === "legacy"
+                        ? "Пополнение подготовлено прежней версией кошелька. В истории открытого счёта платежа на этот адрес нет. " +
+                          "Если вы оплатили его только что, отмените и проверьте позже. Платёж будет виден всем."
+                        : "Пополнение подготовлено, но не оплачено. Платёж уйдёт с открытого баланса и будет виден всем.",
+                    noteKind: action === "legacy" ? "warn" : "info", confirmLabel: "Оплатить" })) return;
+                // After the confirmation: the latest record and the deposit balance are read again under the reservation.
+                const paid = await payDeposit504({ scope, nf, stillCurrent: valid,
+                    due: async r => due504(r.op, await submit50(chain, r)),
+                    pay: (deposit, amount, { onDispatch }) => sendCommittedValue(chain, session.secrets, {
+                        confirmedDomain: net.domain, from: net.own, to: deposit, amount, fee: FEE_STANDARD, stillCurrent: valid, onDispatch }) });
+                if (paid.state === "busy" || paid.state === "wait") {
+                    say("Это пополнение уже оплачивается (возможно, в другой вкладке). Второй раз платить не нужно.");
+                    return;
+                }
+                if (paid.state === "gone") { say("Эта операция уже обработана."); return; }
             }
             say("Ждём включения в блок…");
-            await settle50(chain, p, { stillCurrent: valid, timeoutMs: 120_000 });
+            await settle50(chain, rec, { stillCurrent: valid, timeoutMs: 120_000 });
             await rescan();
         } catch (e) { if (valid()) fail(e?.message ?? "Проверка не удалась."); }
-        finally { if (alive.current) { lock(false); setPending(pending50(net.domain)); } }
+        finally { if (alive.current) { lock(false); setPending(pending50(scope)); } }
     }
 
     if (spendExit) return html`<div class="screen">
@@ -191,7 +211,7 @@ export function Shielded() {
     if (!good) return html`<div class="screen" role="status">${error || "Сверяем сеть…"}</div>`;
     const k = keys.current;
     // Parts that a kept (not yet included) operation spends are neither shown as available nor spent twice.
-    const usable = view ? spendable504(view, net.domain) : null;
+    const usable = view && k ? spendable504(view, scope504(k)) : null;
     const free = usable?.notes.filter(n => !n.spent && n.value > 0) ?? [];
     const shieldMicro = parseMicro50(shieldAmount), outMicro = parseMicro50(outAmount);
     const fee = view ? fee50(view.state) : null, feeText = fee ? formatLgn(String(fee)) : "—";
@@ -221,11 +241,10 @@ export function Shielded() {
                 { label: "Проверка в сети", value: skipped ? `счёт не использовался (пропущено занятых: ${skipped})` : "счёт не использовался" }] : []),
             { label: "Сумма", value: formatLgn(String(outMicro)) },
             { label: "Комиссия", value: feeText },
-        ], "unshield", v => prepareUnshield50(k, v, v.notes, target, outMicro), warnings, height => {
-            if (index === null) return;
-            keepExit50({ domain: net.domain, index, number, address: target, amount: outMicro, height, at: Date.now() });
-            setExits(exits50(net.domain));
-        });
+        ], "unshield", v => prepareUnshield50(k, v, v.notes, target, outMicro), warnings, null,
+            // The fresh exit account is kept with the operation: it reaches the exit list on inclusion, also when that
+            // is only found by a later scan (reconcile504).
+            index === null ? {} : { exit: { domain: net.domain, index, number, address: target, amount: outMicro } });
     }
     async function findExits() {
         if (busy || !valid()) return;
@@ -327,14 +346,16 @@ export function Shielded() {
         <//>
         ${pending.length > 0 && html`<${Card} title="Ожидают включения">
             <p>Операции хранятся только на этом устройстве. Не очищайте данные сайта, пока они не включены в блок.</p>
-            ${pending.map(p => html`<div key=${p.op.nf[0]}>
+            ${pending.map(p => html`<div key=${p.op.nf[0]} data-testid="kept-op">
                 <p>${kinds[p.kind] ?? "Операция"} · ${new Date(p.at).toLocaleString("ru-RU")}
                    ${p.deposit ? " · депозит " + formatLgn(String(p.op.pub_in)) : ""}</p>
                 ${p.deposit && html`<code class="rid-full">${p.deposit}</code>`}
-                <p class="muted small">${p.kind === "shield" && !p.depositTx ? "Пополнение не оплачено."
+                <p class="muted small">${p.legacy ? "Сохранена прежней версией кошелька: неизвестно, была ли она отправлена" +
+                        (p.kind === "shield" && !p.depositTx ? " и оплачена." : ".")
+                    : p.kind === "shield" && !p.depositTx ? "Пополнение не оплачено."
                     : p.sent ? "Отправлена, результат проверяется по блокчейну." : "Не отправлена."}</p>
                 <${Button} kind="secondary" disabled=${busy} onClick=${() => retry(p)}>${p.kind === "shield" && !p.depositTx
-                    ? "Проверить и оплатить пополнение" : p.sent ? "Проверить" : "Отправить"}<//>
+                    ? "Проверить пополнение" : p.sent || p.legacy ? "Проверить" : "Отправить"}<//>
             </div>`)}
         <//>`}
     </div>`;

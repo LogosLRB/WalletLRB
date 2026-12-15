@@ -69,7 +69,9 @@ export function plan504({ final, amount, notes, openBalance, ordinaryFee, shield
     const need = amount + shieldedFee;
     // Every shielded operation pays its fee out of the anonymous balance; the top-up deposit is an ordinary payment.
     const inputs = { final, amount, openBalance, ordinaryFee, round };
-    const done = (steps, fromOpen, topUp) => {
+    // spends: the existing parts the payment is expected to use (their identities); a different choice at execution
+    // time (another part arrived or was spent) changes what the payment reveals and needs a new confirmation.
+    const done = (steps, fromOpen, topUp, spends = []) => {
         const ops = steps.length;
         const ordinary = topUp ? ordinaryFee : 0;
         const anonymousAfter = anonymous + topUp - amount - ops * shieldedFee;
@@ -77,15 +79,17 @@ export function plan504({ final, amount, notes, openBalance, ordinaryFee, shield
         // (mixed funding); a round top-up larger than needed leaves the rest on the anonymous balance.
         // fromOpen + fromAnonymous = amount + fee.total + what stays added to the anonymous balance.
         return { ok: true, final, steps, ops, shieldedFee, amount, fromOpen, topUp, anonymousBefore: anonymous, anonymousAfter,
-            fromAnonymous: Math.max(0, anonymous - anonymousAfter), inputs,
+            fromAnonymous: Math.max(0, anonymous - anonymousAfter), inputs, spends: spends.map(n => n.nf).sort(),
             fee: { ordinary, shielded: ops * shieldedFee, total: ordinary + ops * shieldedFee } };
     };
     // 1. One operation from the anonymous balance.
-    if (selectNotes50(f, need)) return done([{ kind: final }], 0, 0);
+    const one = selectNotes50(f, need);
+    if (one) return done([{ kind: final }], 0, 0, one);
     // 2. Enough on the anonymous balance, but in more than two parts: merge the two largest once (nothing public).
     if (f.length >= 3 && anonymous >= need + shieldedFee) {
         const merged = f[0].value + f[1].value - shieldedFee;
-        if (merged >= need || merged + f[2].value >= need) return done([{ kind: "merge" }, { kind: final }], 0, 0);
+        if (merged >= need || merged + f[2].value >= need)
+            return done([{ kind: "merge" }, { kind: final }], 0, 0, merged >= need ? [f[0], f[1]] : [f[0], f[1], f[2]]);
     }
     // 3. Top-up from the open balance, paired with the largest anonymous part (if any).
     if (!Number.isSafeInteger(ordinaryFee) || ordinaryFee < 0) return { ok: false, reason: "fee", message: "Комиссия перевода неизвестна." };
@@ -99,7 +103,7 @@ export function plan504({ final, amount, notes, openBalance, ordinaryFee, shield
     if (topUp + ordinaryFee > open)
         return { ok: false, reason: "open", need: exact + ordinaryFee, message: "Не хватает средств. Анонимного баланса (" +
             lgn(anonymous) + ") мало, а для пополнения нужно " + lgn(exact + ordinaryFee) + " на открытом балансе." };
-    return done([{ kind: "shield", value: topUp }, { kind: final }], topUp + ordinaryFee, topUp);
+    return done([{ kind: "shield", value: topUp }, { kind: final }], topUp + ordinaryFee, topUp, f[0] ? [f[0]] : []);
 }
 
 /**
@@ -109,7 +113,8 @@ export function plan504({ final, amount, notes, openBalance, ordinaryFee, shield
 export function same504(a, b) {
     return !!(a?.ok && b?.ok && a.final === b.final && a.amount === b.amount && a.topUp === b.topUp && a.fromOpen === b.fromOpen &&
         a.fee.total === b.fee.total && a.steps.length === b.steps.length &&
-        a.steps.every((s, i) => s.kind === b.steps[i].kind && (s.value ?? null) === (b.steps[i].value ?? null)));
+        a.steps.every((s, i) => s.kind === b.steps[i].kind && (s.value ?? null) === (b.steps[i].value ?? null)) &&
+        JSON.stringify(a.spends ?? []) === JSON.stringify(b.spends ?? []));
 }
 
 /** Plain description of a plan change, for the message that asks for a new confirmation. */
@@ -117,6 +122,8 @@ export function changed504(before, after, fmt = lgn) {
     if (!after?.ok) return "Анонимный баланс изменился после подтверждения, и перевод в прежнем виде невозможен" +
         (after?.message ? ": " + after.message : ".");
     const top = p => p.topUp ? `пополнение ${fmt(p.topUp)}` : "без пополнения";
+    if (after.topUp === before.topUp && after.fee.total === before.fee.total && after.steps.length === before.steps.length)
+        return "Анонимный баланс изменился после подтверждения: перевод потратил бы другие его части, а от этого зависит, что можно о нём узнать.";
     return `Анонимный баланс изменился после подтверждения: теперь ${top(after)}, комиссия ${fmt(after.fee.total)}` +
         ` (было: ${top(before)}, ${fmt(before.fee.total)}).`;
 }
@@ -128,7 +135,7 @@ export function changed504(before, after, fmt = lgn) {
  */
 export function anonymousCheck504({ target, fromRid, amount, memoBytes = 0, plan, contactSelected = false, contactError = null, unresolved = 0 }) {
     if (unresolved > 0) return "Предыдущая анонимная операция отправлена, но ещё не подтверждена. Чтобы не заплатить дважды, " +
-        "дождитесь его включения в блок и нажмите «Обновить счёт».";
+        "дождитесь её включения в блок и нажмите «Обновить счёт».";
     if (contactSelected && contactError) return contactError + " Снимите выбор контакта или выберите другой.";
     if (target?.kind === "ordinary" && target.address === fromRid) return "Адрес получателя должен отличаться от вашего адреса.";
     if (!amount) return "Укажите сумму больше нуля, не больше 6 знаков после запятой.";
@@ -137,8 +144,11 @@ export function anonymousCheck504({ target, fromRid, amount, memoBytes = 0, plan
     return null;
 }
 
-/** The open balance is read again after an anonymous payment only if a public deposit was actually sent. */
-export const refreshAfterJob504 = job => !!(job && !job.running && job.depositSent);
+/**
+ * The open balance is read again only if a public deposit was actually sent, and right after the top-up step
+ * (before the random delay of the anonymous step), never at the completion of the anonymous step itself.
+ */
+export const refreshAfterJob504 = job => !!(job && job.depositSent && (job.topUpDone || !job.running));
 
 /** Ordinary payment: amount plus the network fee from the open balance. */
 export function ordinaryPlan504({ amount, openBalance, fee }) {

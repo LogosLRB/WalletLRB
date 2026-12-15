@@ -332,6 +332,8 @@ export async function settle50(chain, built, { stillCurrent = () => true, timeou
         if (Number.isSafeInteger(s?.spent)) return s.spent;
         if (Date.now() - last > 120_000) {
             last = Date.now();
+            // v50.4: the wallet may have been locked while the nullifier was being read.
+            need(stillCurrent(), "Сеанс изменился.");
             await submit50(chain, built).catch(() => {});
         }
         await new Promise(r => setTimeout(r, everyMs));
@@ -346,9 +348,12 @@ export function pending50(domain) {
 }
 export function remember50(domain, built, extra = {}) {
     const list = pending50(domain).filter(p => p.op.nf[0] !== built.op.nf[0]);
-    list.push({ domain, op: built.op, deposit: built.deposit ?? null, kind: built.kind, at: Date.now(), ...extra });
+    list.push({ domain, op: built.op, deposit: built.deposit ?? null, kind: built.kind, at: Date.now(), v: 504, ...extra });
+    // v50.4: records of other wallets and networks (other scopes) are kept as they are.
+    let others = [];
+    try { others = JSON.parse(localStorage.getItem(KEY) || "[]").filter(p => p?.domain !== domain); } catch { others = []; }
     // An operation is ~200 KB. Throws when the device cannot keep it: no value may move then.
-    localStorage.setItem(KEY, JSON.stringify(list.slice(-6)));
+    localStorage.setItem(KEY, JSON.stringify([...others, ...list.slice(-6)]));
     need(pending50(domain).some(p => p.op.nf[0] === built.op.nf[0]), "Не удалось сохранить операцию на устройстве.");
 }
 /** v50.4: records what happened to a kept operation (sent: submitted to the node; depositTx: deposit payment dispatched). */

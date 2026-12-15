@@ -202,3 +202,18 @@ export async function connection50(signal) {
 
 /** True when this browser can build proofs (Tor Browser "Safer"/"Safest" disables WebAssembly). */
 export const wasmAvailable50 = () => typeof WebAssembly === "object" && typeof WebAssembly.instantiate === "function";
+
+// Exits to the wallet's own single-use accounts (public data and a local index only).
+// v50.4: moved here from the Shielded screen, so that an exit is recorded whenever its withdrawal is found included.
+const EXITS = "logos-shielded50-exits";
+export function exits50(domain) {
+    try { return JSON.parse(localStorage.getItem(EXITS) || "[]").filter(e => e?.domain === domain && Number.isSafeInteger(e.index)); }
+    catch { return []; }
+}
+export function keepExit50(row) {
+    let all = [];
+    try { all = JSON.parse(localStorage.getItem(EXITS) || "[]"); } catch { all = []; }
+    all = all.filter(e => !(e?.domain === row.domain && e?.index === row.index));
+    all.push(row);
+    localStorage.setItem(EXITS, JSON.stringify(all.slice(-64)));
+}

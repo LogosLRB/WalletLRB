@@ -39,8 +39,12 @@ function AnonJob({ anon }) {
     const job = anon.job;
     if (!job) return null;
     if (job.running) return html`<p role="status" data-testid="anon-job">Анонимный перевод: ${job.text}</p>`;
-    return html`<p role="status" data-testid="anon-job">${job.error ? "Анонимный перевод не выполнен: " + job.error
-        : "Анонимный перевод выполнен."} <button type="button" class="signature-check" onClick=${clearJob504}>Скрыть</button></p>`;
+    // v50.4: an unknown outcome is not a failure (it may have been paid): never "not done" until the chain shows it.
+    const text = !job.error ? "Анонимный перевод выполнен."
+        : job.outcome === "unknown" ? "Анонимный перевод: результат пока неизвестен. " + job.error
+        : job.outcome === "not-sent" ? "Анонимный перевод не отправлен: " + job.error
+        : "Анонимный перевод не выполнен: " + job.error;
+    return html`<p role="status" data-testid="anon-job">${text} <button type="button" class="signature-check" onClick=${clearJob504}>Скрыть</button></p>`;
 }
 
 // v50.4: the receive screen shows both addresses, each with copy, QR code and one sentence on when to use it.
