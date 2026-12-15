@@ -12,7 +12,12 @@ import * as kem from "./crypto/ml_kem.js";
 import * as aead from "./crypto/aes_gcm.js";
 import { WASM_SHA256 } from "./shielded50_pin.js";
 
+// FEE50 is the fee the bundled prover (shielded50.wasm, pinned) builds into every operation. The network's
+// current fee is the `fee` field of the shielded state (fee50): the wallet shows that one and builds only
+// while both agree (buildable50), so a node release with another fee never receives an operation it refuses.
 export const FEE50 = 783, ENC50 = 1228, PAGE50 = 89, MAX50 = 2 ** 48 - 1;
+/** Upper bound for a fee announced by the network (1 LGN); anything else is not a valid state. */
+export const MAX_FEE50 = 1_000_000;
 export const PREFIX50 = "lrbz50.";
 const P = 0x7f000001;
 const ADDR_LEN = 32 + 32 + 1184 + 4, HEADER = 32 + 1088 + 12, PLAIN = 80, MEMO = 39;
@@ -24,6 +29,20 @@ const hex32 = s => typeof s === "string" && /^[0-9a-f]{64}$/.test(s);
 export const b64 = b => { let s = ""; for (let i = 0; i < b.length; i += 0x8000) s += String.fromCharCode(...b.subarray(i, i + 0x8000)); return btoa(s); };
 export const unb64 = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
 const amount = v => Number.isSafeInteger(v) && v >= 0 && v <= MAX50;
+const lgn50 = micro => (micro / 1e6).toFixed(6).replace(/0+$/, "").replace(/\.$/, "").replace(".", ",") + " LGN";
+/** The fee per shielded operation announced in the network's shielded state, or null when it is not valid. */
+export function fee50(state) {
+    const f = state?.fee;
+    return Number.isSafeInteger(f) && f > 0 && f <= MAX_FEE50 ? f : null;
+}
+/** null when this wallet can build operations for the view's fee, else the reason in plain words. */
+export function buildable50(view) {
+    const f = fee50(view?.state ?? view);
+    if (f === null) return "Сеть не сообщила комиссию анонимных операций. Обновите страницу и повторите.";
+    return f === FEE50 ? null : `Сеть изменила комиссию анонимной операции на ${lgn50(f)}, а эта версия кошелька ` +
+        `строит операции с комиссией ${lgn50(FEE50)}. Анонимный баланс виден, но отправка недоступна до обновления кошелька.`;
+}
+const fee = view => { const why = buildable50(view); if (why) fail(why); return view.fee ?? fee50(view.state); };
 /** 8 uniformly random canonical KoalaBear limbs, little-endian u32 each. */
 export function randomDigest50() {
     const out = new Uint8Array(32), dv = new DataView(out.buffer);
@@ -172,7 +191,7 @@ export async function open50(k, enc, cm, domain) {
 /** Download every leaf, check the tree against the node's root, find own notes. */
 export async function scan50(chain, k, onProgress) {
     const st = await chain.shieldedState();
-    need(st?.enabled === true && Number.isSafeInteger(st.count) && st.count >= 0 && hex32(st.root) && st.fee === FEE50,
+    need(st?.enabled === true && Number.isSafeInteger(st.count) && st.count >= 0 && hex32(st.root) && fee50(st) !== null,
         "Скрытые платежи в этой сети не включены.");
     const leaves = [];
     while (leaves.length < st.count) {
@@ -200,7 +219,7 @@ export async function scan50(chain, k, onProgress) {
         notes.push({ index: l.index, value: n.value, rcm: n.rcm, memo: n.memo, rho: c.rho, nf: c.nf, cm: l.cm, height: l.height, spent: spent.has(c.nf) });
     }
     const balance = notes.filter(n => !n.spent).reduce((a, n) => a + n.value, 0);
-    return { root, count: st.count, leaves: cms, notes, balance, state: st };
+    return { root, count: st.count, leaves: cms, notes, balance, state: st, fee: fee50(st) };
 }
 
 // ── operations ──
@@ -221,37 +240,43 @@ async function build(k, view, ins, outs, pubIn, pubOut, recipient) {
     const enc = [];
     for (let j = 0; j < 2; j++) enc.push(await seal50(o[j].address, o[j].value, o[j].rcm, plan.cm[j], k.domain, o[j].memo));
     const seed = bytesToHex(crypto.getRandomValues(new Uint8Array(32)));
-    return await call50(4, { network: k.domain, leaves: view.leaves, root: view.root, spends: ins, outs: wireOuts,
+    const built = await call50(4, { network: k.domain, leaves: view.leaves, root: view.root, spends: ins, outs: wireOuts,
         pub_in: pubIn, pub_out: pubOut, recipient, enc, seed });
+    need(built?.op?.fee === (view.fee ?? fee50(view.state)), "Комиссия операции не совпала с комиссией сети. Операция не отправлена.");
+    return built;
 }
 /** Shield: build and let the node verify the operation BEFORE any value moves. */
 export async function prepareShield50(k, view, value) {
-    need(amount(value) && value > FEE50, "Сумма должна быть больше комиссии 0,000783 LGN.");
-    return build(k, view, [dummy(), dummy()], [{ address: k.address, value: value - FEE50 }, { address: k.address, value: 0 }], value, 0, null);
+    const f = fee(view);
+    need(amount(value) && value > f, `Сумма должна быть больше комиссии ${lgn50(f)}.`);
+    return build(k, view, [dummy(), dummy()], [{ address: k.address, value: value - f }, { address: k.address, value: 0 }], value, 0, null);
 }
 export async function prepareTransfer50(k, view, notes, to, value, memo = "") {
     parseAddress50(to);
+    const f = fee(view);
     need(amount(value) && value > 0, "Укажите сумму.");
-    const ins = selectNotes50(notes, value + FEE50);
-    need(ins, "Не хватает скрытых средств в одной-двух нотах. Сначала объедините ноты.");
+    const ins = selectNotes50(notes, value + f);
+    need(ins, "Не хватает анонимных средств в одной-двух частях баланса. Сначала объедините их.");
     const total = ins.reduce((a, n) => a + n.value, 0);
     return build(k, view, [spendOf(k, ins[0]), ins[1] ? spendOf(k, ins[1]) : dummy()],
-        [{ address: to, value, memo }, { address: k.address, value: total - value - FEE50 }], 0, 0, null);
+        [{ address: to, value, memo }, { address: k.address, value: total - value - f }], 0, 0, null);
 }
 export async function prepareMerge50(k, view, notes) {
+    const f = fee(view);
     const free = notes.filter(n => !n.spent && n.value > 0).sort((a, b) => b.value - a.value);
-    need(free.length >= 2 && free[0].value + free[1].value > FEE50, "Объединять нечего.");
+    need(free.length >= 2 && free[0].value + free[1].value > f, "Объединять нечего.");
     return build(k, view, [spendOf(k, free[0]), spendOf(k, free[1])],
-        [{ address: k.address, value: free[0].value + free[1].value - FEE50 }, { address: k.address, value: 0 }], 0, 0, null);
+        [{ address: k.address, value: free[0].value + free[1].value - f }, { address: k.address, value: 0 }], 0, 0, null);
 }
 export async function prepareUnshield50(k, view, notes, rid, value) {
     need(typeof rid === "string" && rid.startsWith("lrbpq2_"), "Вывод возможен только на адрес lrbpq2.");
+    const f = fee(view);
     need(amount(value) && value > 0, "Укажите сумму.");
-    const ins = selectNotes50(notes, value + FEE50);
-    need(ins, "Не хватает скрытых средств в одной-двух нотах. Сначала объедините ноты.");
+    const ins = selectNotes50(notes, value + f);
+    need(ins, "Не хватает анонимных средств в одной-двух частях баланса. Сначала объедините их.");
     const total = ins.reduce((a, n) => a + n.value, 0);
     return build(k, view, [spendOf(k, ins[0]), ins[1] ? spendOf(k, ins[1]) : dummy()],
-        [{ address: k.address, value: total - value - FEE50 }, { address: k.address, value: 0 }], 0, value, rid);
+        [{ address: k.address, value: total - value - f }, { address: k.address, value: 0 }], 0, value, rid);
 }
 /** Submit to the node. Returns the node's answer; a known spend counts as done. */
 export async function submit50(chain, built) {

@@ -1,0 +1,191 @@
+// Testnet D v50.4: one Send screen for ordinary, one-time stealth and anonymous payments.
+// Pure planning only (no network, no keys): what the recipient text is, which operations a payment
+// needs, what it costs in total and what it reveals. The operations themselves are the v50.3 ones
+// (shielded50.js, stealth_send.js); nothing here changes what the network accepts.
+import { isCommittedPaymentRid, committedAddressPrefix } from "./tx.js";
+import { readStealthRid } from "./once44.js";
+import { PREFIX50, MAX50, fee50, parseAddress50, selectNotes50 } from "./shielded50.js";
+import { isRound50, plural50, shieldWarnings50, exitWarnings50, MIN_OPS50 } from "./privacy50.js";
+
+export const OPS504 = ["операция", "операции", "операций"];
+
+/**
+ * What the text in the recipient field is.
+ * kind: "empty" | "ordinary" (lrbpq2_) | "stealth" (lrbs1_, one-time RID) | "anonymous" (lrbz50.) | "invalid".
+ */
+export function recipient504(text, domain) {
+    const raw = typeof text === "string" ? text.replace(/^[ \t\r\n]+|[ \t\r\n]+$/g, "") : "";
+    if (!raw) return { kind: "empty" };
+    if (raw.startsWith(PREFIX50)) {
+        try { parseAddress50(raw); return { kind: "anonymous", address: raw }; }
+        catch (e) { return { kind: "invalid", error: (e?.message ?? "Анонимный адрес повреждён.") + " Скопируйте адрес целиком." }; }
+    }
+    if (raw.startsWith("lrbs1_")) {
+        const rid = readStealthRid(raw, domain);
+        return rid?.address ? { kind: "stealth", address: rid.address, raw: rid.raw } : { kind: "invalid", error: rid?.error };
+    }
+    if (raw.startsWith(committedAddressPrefix))
+        return isCommittedPaymentRid(raw) ? { kind: "ordinary", address: raw }
+            : { kind: "invalid", error: "Обычный адрес lrbpq2_ повреждён или неполный. Скопируйте адрес целиком." };
+    return { kind: "invalid", error: "Не похоже на адрес. Адрес начинается с lrbpq2_ (обычный), lrbz50. (анонимный) или lrbs1_ (разовый стелс-RID)." };
+}
+
+/** Smallest amount with at most two significant digits that is not below `micro` (see isRound50). */
+export function roundUp504(micro) {
+    if (!Number.isSafeInteger(micro) || micro <= 0) return null;
+    if (isRound50(micro)) return micro;
+    const unit = 10 ** (String(micro).length - 2);
+    const r = Math.ceil(micro / unit) * unit;
+    return Number.isSafeInteger(r) ? r : null;
+}
+
+const free504 = notes => (notes ?? []).filter(n => !n.spent && n.value > 0).sort((a, b) => b.value - a.value);
+
+/** Most that one anonymous operation can send from the current anonymous balance (two parts at most). */
+export function anonymousMax504(notes, fee) {
+    const f = free504(notes);
+    const best = (f[0]?.value ?? 0) + (f[1]?.value ?? 0) - fee;
+    return best > 0 ? best : 0;
+}
+
+/**
+ * Plan of an anonymous payment of `amount` micro-LGN.
+ * final: "transfer" (to an anonymous lrbz50. address) or "unshield" (out of the pool to an ordinary lrbpq2_ address).
+ * The anonymous balance is used first. If two of its parts cannot cover the payment, either one merge of the two
+ * largest parts makes it possible (nothing public), or a top-up from the open balance is added (public deposit).
+ * The top-up is rounded up to a round amount when the open balance allows: the deposit is public, and a round
+ * deposit is harder to match with the payment. The rest stays on the anonymous balance.
+ * Returns { ok: true, final, steps, ops, shieldedFee, amount, fee: { ordinary, shielded, total }, fromOpen, topUp,
+ * anonymousBefore, anonymousAfter, fromAnonymous }
+ * or { ok: false, reason, message }.
+ */
+export function plan504({ final, amount, notes, openBalance, ordinaryFee, shieldedFee, round = true }) {
+    if (final !== "transfer" && final !== "unshield") throw new Error("final");
+    if (!Number.isSafeInteger(shieldedFee) || shieldedFee <= 0) return { ok: false, reason: "fee", message: "Комиссия анонимных операций неизвестна. Обновите страницу." };
+    if (!Number.isSafeInteger(amount) || amount <= 0 || amount + shieldedFee > MAX50)
+        return { ok: false, reason: "amount", message: "Укажите сумму больше нуля." };
+    const f = free504(notes);
+    const anonymous = f.reduce((a, n) => a + n.value, 0);
+    const need = amount + shieldedFee;
+    // Every shielded operation pays its fee out of the anonymous balance; the top-up deposit is an ordinary payment.
+    const done = (steps, fromOpen, topUp) => {
+        const ops = steps.length;
+        const ordinary = topUp ? ordinaryFee : 0;
+        const anonymousAfter = anonymous + topUp - amount - ops * shieldedFee;
+        return { ok: true, final, steps, ops, shieldedFee, amount, fromOpen, topUp, anonymousBefore: anonymous, anonymousAfter,
+            // Without a top-up: how much the anonymous balance goes down (amount and fees).
+            fromAnonymous: topUp ? null : anonymous - anonymousAfter,
+            fee: { ordinary, shielded: ops * shieldedFee, total: ordinary + ops * shieldedFee } };
+    };
+    // 1. One operation from the anonymous balance.
+    if (selectNotes50(f, need)) return done([{ kind: final }], 0, 0);
+    // 2. Enough on the anonymous balance, but in more than two parts: merge the two largest once (nothing public).
+    if (f.length >= 3 && anonymous >= need + shieldedFee) {
+        const merged = f[0].value + f[1].value - shieldedFee;
+        if (merged >= need || merged + f[2].value >= need) return done([{ kind: "merge" }, { kind: final }], 0, 0);
+    }
+    // 3. Top-up from the open balance, paired with the largest anonymous part (if any).
+    if (!Number.isSafeInteger(ordinaryFee) || ordinaryFee < 0) return { ok: false, reason: "fee", message: "Комиссия перевода неизвестна." };
+    const base = f[0]?.value ?? 0;
+    const exact = need - base + shieldedFee;       // the new part is worth exact - fee = need - base
+    if (!Number.isSafeInteger(openBalance))
+        return { ok: false, reason: "open-unknown", message: "Анонимного баланса не хватает, а открытый баланс ещё не загружен. Нажмите «Обновить счёт»." };
+    const open = openBalance;
+    let topUp = round ? roundUp504(exact) : exact;
+    if (topUp === null || topUp + ordinaryFee > open) topUp = exact;
+    if (topUp + ordinaryFee > open)
+        return { ok: false, reason: "open", need: exact + ordinaryFee, message: "Не хватает средств. Анонимного баланса (" +
+            lgn(anonymous) + ") мало, а для пополнения нужно " + lgn(exact + ordinaryFee) + " на открытом балансе." };
+    return done([{ kind: "shield", value: topUp }, { kind: final }], topUp + ordinaryFee, topUp);
+}
+
+/** Ordinary payment: amount plus the network fee from the open balance. */
+export function ordinaryPlan504({ amount, openBalance, fee }) {
+    if (!Number.isSafeInteger(amount) || amount <= 0) return { ok: false, reason: "amount", message: "Укажите сумму больше нуля." };
+    const total = amount + fee;
+    return Number.isSafeInteger(openBalance) && total > openBalance
+        ? { ok: false, reason: "open", message: "Недостаточно средств на открытом балансе." }
+        : { ok: true, final: "pay", steps: [{ kind: "pay" }], ops: 1, shieldedFee: 0, fee: { ordinary: fee, shielded: 0, total: fee }, fromOpen: total, amount };
+}
+
+/** "0,51 LGN" (Russian decimal comma, like privacy50). */
+export function lgn(micro) {
+    const s = (Number(micro) / 1e6).toFixed(6).replace(/0+$/, "").replace(/\.$/, "");
+    return s.replace(".", ",") + " LGN";
+}
+
+/** Number of network operations of a plan; a top-up is two (the public deposit and the shielded operation). */
+export const operations504 = plan => plan.steps.length + (plan.steps.some(s => s.kind === "shield") ? 1 : 0);
+
+/** One line about the fee for the form: "Комиссия 0,002349 LGN (3 операции)". */
+export function feeLine504(plan, fmt = lgn) {
+    const n = operations504(plan);
+    return `Комиссия ${fmt(plan.fee.total)}` + (n > 1 ? ` (${n} ${plural50(n, OPS504)})` : "");
+}
+
+/** Every fee of the plan in plain words, for "подробнее". */
+export function feeParts504(plan, fmt = lgn) {
+    const parts = [], f = plan.shieldedFee;
+    for (const s of plan.steps) {
+        if (s.kind === "shield") {
+            parts.push(`перевод ${fmt(s.value)} с открытого баланса в анонимный пул: ${fmt(plan.fee.ordinary)}`);
+            parts.push(`зачисление на анонимный баланс: ${fmt(f)}`);
+        }
+        if (s.kind === "merge") parts.push(`объединение частей анонимного баланса: ${fmt(f)}`);
+        if (s.kind === "transfer") parts.push(`анонимный перевод: ${fmt(f)}`);
+        if (s.kind === "unshield") parts.push(`перевод из анонимного пула на обычный адрес: ${fmt(f)}`);
+        if (s.kind === "pay") parts.push(`обычный перевод: ${fmt(plan.fee.ordinary)}`);
+    }
+    return parts;
+}
+
+/**
+ * What an anonymous payment may reveal: one short line (or null) and the full list for "подробнее".
+ * - top-up: the deposit is public and the payment follows it in time;
+ * - unshield: amount and recipient are public (exitWarnings50: pool size, round amount, whole part, age);
+ * - transfer from the anonymous balance: nothing public about amount, sender or recipient.
+ */
+export function privacy504(plan, { state, height, notes, recipient, mainAddress, delay = false } = {}) {
+    if (!plan?.ok) return { line: null, details: [], linkable: false };
+    const details = [];
+    const topUp = plan.steps.find(s => s.kind === "shield");
+    if (topUp) {
+        details.push("Пополнение анонимного баланса видно всем: с какого адреса и сколько. " +
+            (delay ? "Перевод уйдёт в случайный момент через 1–15 минут после пополнения, это затрудняет сопоставление по времени."
+                : "Если перевод уйдёт сразу после пополнения, наблюдатель может догадаться, что его отправили вы."));
+        for (const w of shieldWarnings50({ state, amount: topUp.value })) if (!details.includes(w)) details.push(w);
+        details.push("Безопаснее пополнять анонимный баланс заранее (экран «Анонимный баланс»), а отправлять позже.");
+    }
+    if (plan.final === "unshield") {
+        // The recipient is someone else's ordinary address: the line above already says it is public, so the
+        // generic "recipient is visible" item of exitWarnings50 is left out (fresh: true); the main-address check stays.
+        const spends = topUp ? [] : selectNotes50(free504(notes), plan.amount + plan.shieldedFee) ?? [];
+        for (const w of exitWarnings50({ state, height: topUp ? null : height, spends, amount: plan.amount,
+            recipient, mainAddress, fresh: true, fee: plan.shieldedFee })) if (!details.includes(w)) details.push(w);
+    } else if (!topUp) {
+        const ops = Number(state?.ops);
+        if (Number.isSafeInteger(ops) && ops < MIN_OPS50)
+            details.push(`В анонимном пуле пока ${ops} ${plural50(ops, OPS504)}. Сумма и получатель перевода всё равно не видны, ` +
+                "но при выводе из пула сопоставить вход и выход проще, пока участников мало.");
+    }
+    const linkable = !!topUp && !delay;
+    const line = plan.final === "unshield"
+        ? "Сумма и получатель будут видны всем, ваш адрес — нет." + (topUp ? (delay
+            ? " Перевод уйдёт через 1–15 минут после пополнения." : " Пополнение прямо перед переводом можно связать с вами по времени.") : "")
+        : topUp ? (delay ? "Пополнение видно всем; перевод уйдёт через 1–15 минут после него."
+            : "Пополнение видно всем: перевод сразу после него можно связать с вами по времени.")
+        : null;
+    return { line, details, linkable };
+}
+
+/** Plain sentence about what a payment to this kind of recipient shows publicly. */
+export function visibility504(kind, anonymous) {
+    if (kind === "anonymous") return "Анонимный адрес: сумма, отправитель и получатель не будут видны в блокчейне.";
+    if (kind === "stealth") return "Разовый стелс-RID: сумма и адреса будут видны в блоке.";
+    if (kind === "ordinary") return anonymous
+        ? "Анонимно на обычный адрес: ваш адрес не будет виден, сумма и получатель — будут."
+        : "Обычный перевод: сумма и оба адреса будут видны всем.";
+    return "Вставьте адрес получателя: обычный (lrbpq2_…), анонимный (lrbz50.…) или разовый стелс-RID (lrbs1_…).";
+}
+
+export { fee50 };

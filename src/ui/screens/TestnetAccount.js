@@ -8,6 +8,66 @@ import { getAppState, setAppState, useAppState } from "../state.js";
 import { Card, Button, Notice, CopyPill, formatLgn, shortRid } from "../components.js";
 import { grantAtHeight38, retryLocator38, registerNewAccount, registrationOffer } from "../../registration33.js";
 import { protectedAccount } from "../../payment_policy.js";
+import { paymentAddressCode } from "../../payment_recipient.js";
+import { useAnon504, loadAnon504, clearJob504 } from "../anon504.js";
+import { QrCode } from "../Qr504.js";
+
+const shortAnon = a => a.slice(0, 18) + "…" + a.slice(-10);
+
+// v50.4: the anonymous balance next to the open one, in plain words.
+function AnonBalance({ anon }) {
+    if (anon.status === "off") return null;
+    const amount = anon.status === "nowasm" ? "недоступен"
+        : anon.balance !== null && anon.balance !== undefined ? formatLgn(anon.balance) : "…";
+    return html`<div class="balance-box" data-testid="balance-anon">
+        <span class="balance-label">Анонимный</span>
+        <div class="balance-headline"><span class="balance-anon">${amount}</span></div>
+        ${anon.status === "nowasm" ? html`<small class="muted">Браузер отключил WebAssembly (например, Tor Browser на уровне
+            «Безопаснее»). Для анонимных переводов нужен уровень «Стандартный».</small>`
+        : anon.status === "error" ? html`<small class="muted" role="status">Не удалось проверить: ${anon.error}</small>`
+        : anon.status === "loading" ? html`<small class="muted" role="status">Считаем анонимный баланс${anon.progress ? ` (${anon.progress})` : ""}…</small>`
+        : html`<small class="muted">Сумму, отправителя и получателя анонимного перевода видят только участники.</small>`}
+        ${anon.kept > 0 && !anon.job?.running && html`<small class="muted">Ожидают отправки на этом устройстве: ${anon.kept}.
+            <a href="#/shielded" onClick=${e => { e.preventDefault(); setRoute("/shielded"); }}>Открыть</a></small>`}
+    </div>`;
+}
+
+// v50.4: one line about an anonymous payment that runs in the background (started on the Send screen).
+function AnonJob({ anon }) {
+    const job = anon.job;
+    if (!job) return null;
+    if (job.running) return html`<p role="status" data-testid="anon-job">Анонимный перевод: ${job.text}</p>`;
+    return html`<p role="status" data-testid="anon-job">${job.error ? "Анонимный перевод не выполнен: " + job.error
+        : "Анонимный перевод выполнен."} <button type="button" class="signature-check" onClick=${clearJob504}>Скрыть</button></p>`;
+}
+
+// v50.4: the receive screen shows both addresses, each with copy, QR code and one sentence on when to use it.
+function ReceiveAddresses({ rid, anon }) {
+    return html`<${Card} title="Обычный адрес">
+            <div data-testid="receive-open">
+                <code class="rid-full">${rid}</code>
+                <${CopyPill} text=${rid} label="Скопировать обычный адрес" />
+                <p>Для обычных переводов из любого кошелька LOGOS. Сумма и оба адреса будут видны всем.</p>
+                <${QrCode} text=${rid} label="QR-код обычного адреса" />
+                <p class="muted small">Код сверки: ${paymentAddressCode(rid)}</p>
+            </div>
+        <//>
+        ${anon.status !== "off" && html`<${Card} title="Анонимный адрес">
+            <div data-testid="receive-anon">
+            ${anon.address ? html`
+                <code class="rid-full" title=${anon.address}>${shortAnon(anon.address)}</code>
+                <${CopyPill} text=${anon.address} label="Скопировать анонимный адрес" />
+                <p>Для анонимных переводов: сумму и отправителя увидите только вы. Адрес постоянный — его можно
+                    давать многим, отдельный адрес на каждый платёж не нужен.</p>
+                <${QrCode} text=${anon.address} label="QR-код анонимного адреса" />
+                <p class="muted small">Код сверки: ${paymentAddressCode(anon.address)}</p>
+                <details><summary>Показать адрес целиком</summary><code class="rid-full">${anon.address}</code></details>`
+            : anon.status === "nowasm" ? html`<p>Анонимный адрес недоступен: браузер отключил WebAssembly.</p>`
+            : anon.status === "error" ? html`<p role="status">Анонимный адрес не получен: ${anon.error}</p>`
+            : html`<p role="status">Готовим анонимный адрес…</p>`}
+            </div>
+        <//>`}`;
+}
 
 function downloadGrant(grant, name = "logos-testnet-grant.json") {
     const link = document.createElement("a");
@@ -153,7 +213,8 @@ export function TestnetAccount({ receive }) {
         return () => { cancelled = true; clearTimeout(timer); };
     }, [session, chain, seq, receive]);
     const data = snapshot?.session === session && snapshot.chain === chain ? snapshot : null;
-    const reload = () => refresh(v => v + 1);
+    const reload = () => { refresh(v => v + 1); loadAnon504({ force: true }); };
+    const anon = useAnon504({ load: import.meta.env?.VITE_LOGOS_SHIELDED50 === "1" });
     function requestGrant() {
         if (!sameAccount() || session.requestGrant33 || !data?.grant?.request) return;
         session.requestGrant33 = { rid: data.rid, domain: data.head.payment_network_domain };
@@ -161,13 +222,22 @@ export function TestnetAccount({ receive }) {
     }
     return html`<div class="screen">
         <${WalletUpdate} canOpen=${!!data && !progress && !data.grant?.wait} />
-        <${Card} kind="hero" title=${receive ? "Получить тестовые LGN" : "Тестовые LGN · lrbpq2"}>
+        ${receive && data && html`<${ReceiveAddresses} rid=${data.rid} anon=${anon} />`}
+        <${Card} kind="hero" title=${receive ? "Получить тестовые LGN" : "Тестовые LGN"}>
             <p>Новая Testnet LRB21. Старая история и балансы в неё не переносятся.
                Используйте отдельный тестовый кошелёк.</p>
             ${progress && html`<p role="status">${progress}</p>`}
             ${error ? html`<${Notice} kind="error">${error}<//>` : null}
             ${data && html`
-                <div class="balance-headline"><span class="balance-amount">${formatLgn(data.balance.balance)}</span></div>
+                <div class="balance-pair">
+                    <div class="balance-box" data-testid="balance-open">
+                        <span class="balance-label">Открытый</span>
+                        <div class="balance-headline"><span class="balance-amount">${formatLgn(data.balance.balance)}</span></div>
+                        <small class="muted">Обычные переводы: сумма и адреса видны всем.</small>
+                    </div>
+                    <${AnonBalance} anon=${anon} />
+                </div>
+                <${AnonJob} anon=${anon} />
                 ${data.grant && html`<p role="status">${data.grant.text}</p>`}
                 ${data.grant?.request && html`
                     <${Button} onClick=${requestGrant}>Запросить 100 тестовых LGN<//>
@@ -185,9 +255,8 @@ export function TestnetAccount({ receive }) {
                 ${(data.grant?.file || (!data.grant?.wait && data.head.distribution?.issued > 0)) &&
                     html`<${GrantFile} view=${data} current=${sameAccount} />`}
                 <p>Финализирован блок ${data.head.finalized}</p>
-                <code class="rid-full">${data.rid}</code>
-                <${CopyPill} text=${data.rid} label="Скопировать адрес" />
-                ${receive && html`<p>Для получения перевода передайте отправителю только публичный адрес.</p>`}
+                ${!receive && html`<code class="rid-full">${data.rid}</code>
+                <${CopyPill} text=${data.rid} label="Скопировать адрес" />`}
                 <details><summary>Сеть и подписи</summary>
                     <p>Chain ID · идентификатор сети</p><code class="rid-full">${data.head.chain_id}</code>
                     <p>Домен подписи</p><code class="rid-full">${data.head.payment_network_domain}</code>
@@ -198,7 +267,7 @@ export function TestnetAccount({ receive }) {
                 <${Button} kind="secondary" onClick=${() => setRoute("/stealth")}>Стелс-RID · разовый адрес<//>
             `}
             ${import.meta.env?.VITE_LOGOS_SHIELDED50 === "1" && data?.head?.shielded?.format === "shielded50-v1" && html`
-                <${Button} kind="secondary" onClick=${() => setRoute("/shielded")}>Скрытые платежи · CANDIDATE<//>
+                <${Button} kind="secondary" onClick=${() => setRoute("/shielded")}>Анонимный баланс: пополнить или вывести<//>
             `}
             <${Button} kind="secondary" disabled=${!!progress} onClick=${reload}>Обновить<//>
         <//>

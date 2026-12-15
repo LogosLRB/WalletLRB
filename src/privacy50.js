@@ -66,7 +66,7 @@ export function shieldWarnings50({ state, amount }) {
  * Warnings shown before an unshield (amount and recipient leaving the pool are public).
  * `spends` are the wallet's own notes that the operation consumes.
  */
-export function exitWarnings50({ state, height, spends, amount, recipient, mainAddress, fresh }) {
+export function exitWarnings50({ state, height, spends, amount, recipient, mainAddress, fresh, fee = state?.fee ?? FEE50 }) {
     const w = poolWarnings(state);
     if (recipient && mainAddress && recipient === mainAddress)
         w.push("Это ваш основной адрес. Если с него же вы пополняли пул, вход и выход связаны напрямую. Лучше вывести на новый одноразовый адрес.");
@@ -77,7 +77,7 @@ export function exitWarnings50({ state, height, spends, amount, recipient, mainA
         w.push(`Сумма вывода ${lgn(amount)} необычная и легко узнаётся.` + (r ? ` Безопаснее круглая сумма, например ${lgn(r)}.` : ""));
     }
     const total = (spends ?? []).reduce((a, n) => a + n.value, 0);
-    if (spends?.length && total === amount + FEE50)
+    if (spends?.length && total === amount + fee)
         w.push("Вы выводите ноту целиком. Сумма вывода тогда отличается от суммы входа только на комиссии, и их легко сопоставить. Оставьте часть в пуле.");
     if (Number.isSafeInteger(height)) {
         const youngest = Math.max(...(spends ?? []).map(n => n.height).filter(Number.isSafeInteger));

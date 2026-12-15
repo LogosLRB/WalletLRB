@@ -3,6 +3,9 @@
 import { useEffect, useRef, useState } from "preact/hooks";
 import { html } from "../htm.js";
 import { Button, Card, CopyPill, Notice, formatLgn } from "../components.js";
+import { FEE_STANDARD } from "../../fees.js";
+import { Connection504 } from "../Connection504.js";
+import { setAnonView504 } from "../anon504.js";
 import { getAppState, useAppState } from "../state.js";
 import { setRoute } from "../router.js";
 import { confirmAction } from "../verify.js";
@@ -12,11 +15,11 @@ import { sendCommittedValue } from "../../stealth_send.js";
 import { address27 } from "../../stealth27.js";
 import { Send } from "./Send.js";
 import {
-    shieldWarnings50, exitWarnings50, randomDelay50, wait50, connection50, wasmAvailable50, MIN_OPS50,
+    shieldWarnings50, exitWarnings50, randomDelay50, wait50, connection50, wasmAvailable50, MIN_OPS50, plural50,
     freshExit50, reserveExit50, recoverExits50, exitNumber50,
 } from "../../privacy50.js";
 import {
-    FEE50, MAX50, keys50, dispose50, scan50, parseAddress50, prepareShield50, prepareTransfer50,
+    MAX50, keys50, dispose50, scan50, prepareShield50, fee50, buildable50,
     prepareMerge50, prepareUnshield50, submit50, settle50, pending50, remember50, forget50, selectNotes50,
 } from "../../shielded50.js";
 
@@ -34,6 +37,7 @@ function keepExit50(row) {
     localStorage.setItem(EXITS, JSON.stringify(all.slice(-64)));
 }
 const listOf = items => html`<ul>${items.map((t, i) => html`<li key=${i}>${t}</li>`)}</ul>`;
+const OPS = ["операция", "операции", "операций"];
 const CLASSICAL = conn => conn?.pq === false
     ? [`Соединение браузера с сайтом использует классический обмен ключами (${conn.kex}). Записанный сейчас трафик будущий квантовый компьютер сможет расшифровать и узнать, с какого IP отправлена операция. Обновите браузер: Chrome 131+, Firefox 132+, Safari 26+.`]
     : [];
@@ -52,14 +56,13 @@ const field = (label, value, set, busy, mode = "text") => html`<label class="fie
     <input class="field-input" type="text" inputmode=${mode} autocomplete="off" spellcheck=${false}
         value=${value} onInput=${e => set(e.target.value.trim())} disabled=${busy} />
 </label>`;
-const kinds = { shield: "Скрытие", transfer: "Скрытый перевод", unshield: "Вывод" };
+const kinds = { shield: "Пополнение", transfer: "Анонимный перевод", unshield: "Вывод", merge: "Объединение" };
 
 export function Shielded() {
     const { chain, session } = useAppState();
     const [net, ready] = useState(null), [view, setView] = useState(null);
     const [error, fail] = useState(""), [status, say] = useState(""), [busy, lock] = useState(false);
     const [shieldAmount, setShieldAmount] = useState("");
-    const [to, setTo] = useState(""), [amount, setAmount] = useState(""), [memo, setMemo] = useState("");
     const [outTo, setOutTo] = useState(""), [outAmount, setOutAmount] = useState("");
     const [pending, setPending] = useState([]);
     const [exitMode, setExitMode] = useState("fresh"), [delayOn, setDelayOn] = useState(false);
@@ -70,10 +73,11 @@ export function Shielded() {
 
     async function rescan(k = keys.current) {
         if (!k || !valid()) return;
-        say("Читаем общий список нот и ищем свои…");
-        const v = await scan50(chain, k, (n, total) => valid() && say(`Прочитано нот: ${n} из ${total}`));
+        say("Читаем анонимный пул и ищем свои поступления…");
+        const v = await scan50(chain, k, (n, total) => valid() && say(`Читаем анонимный пул: ${n} из ${total}`));
         if (!valid()) return;
         setView(v);
+        setAnonView504(v);
         setPending(pending50(k.domain));
         setExits(exits50(k.domain));
         say("");
@@ -109,10 +113,14 @@ export function Shielded() {
     // Build -> keep locally -> node verifies -> (shield: pay deposit) -> wait for inclusion.
     async function run(title, fields, prepare, deposit = false, warnings = [], after = null) {
         if (busy || !valid() || !keys.current || !view) return;
+        const why = buildable50(view);
+        if (why) { fail(why); return; }
         const warn = [...warnings, ...CLASSICAL(conn)];
         const base = "Доказательство строится в браузере, ключи не покидают устройство." +
             (delayOn ? " Операция уйдёт в случайный момент в течение 1–15 минут, не закрывайте вкладку." : "");
-        const note = warn.length ? html`<p>${base}</p><p><b>Что может связать эту операцию с вами:</b></p>${listOf(warn)}` : base;
+        // v50.4: one line, the list under "подробнее" (never a wall of text).
+        const note = warn.length ? html`<p>${base}</p><details><summary>Что может связать эту операцию с вами: ${warn.length}
+            ${plural50(warn.length, ["пункт", "пункта", "пунктов"])} (подробнее)</summary>${listOf(warn)}</details>` : base;
         if (!await confirmAction({ kind: title, fields, note, noteKind: warn.length ? "warn" : "info",
             confirmLabel: warn.length ? "Понимаю, отправить" : undefined })) return;
         lock(true); fail("");
@@ -131,7 +139,7 @@ export function Shielded() {
                     say("Переводим сумму на разовый адрес депозита…");
                     await sendCommittedValue(chain, session.secrets, {
                         confirmedDomain: net.domain, from: net.own, to: built.deposit,
-                        amount: BigInt(built.op.pub_in) - have, fee: FEE50, stillCurrent: valid,
+                        amount: BigInt(built.op.pub_in) - have, fee: FEE_STANDARD, stillCurrent: valid,
                     });
                 }
             }
@@ -140,7 +148,7 @@ export function Shielded() {
             forget50(net.domain, built.op.nf[0]);
             if (after) after(height);
             await rescan();
-            setShieldAmount(""); setAmount(""); setMemo(""); setTo(""); setOutAmount("");
+            setShieldAmount(""); setOutAmount("");
         } catch (e) {
             if (valid()) { fail(e?.message ?? "Операция не выполнена."); say(""); setPending(pending50(net.domain)); }
         } finally {
@@ -168,7 +176,8 @@ export function Shielded() {
     if (!good) return html`<div class="screen" role="status">${error || "Сверяем сеть…"}</div>`;
     const k = keys.current;
     const free = view?.notes.filter(n => !n.spent && n.value > 0) ?? [];
-    const shieldMicro = parseMicro50(shieldAmount), sendMicro = parseMicro50(amount), outMicro = parseMicro50(outAmount);
+    const shieldMicro = parseMicro50(shieldAmount), outMicro = parseMicro50(outAmount);
+    const fee = view ? fee50(view.state) : null, feeText = fee ? formatLgn(String(fee)) : "—";
     const ops = Number(view?.state?.ops);
     const outReady = exitMode === "fresh" || (exitMode === "main" ? !!net.own : outTo.startsWith("lrbpq2_"));
     async function unshield() {
@@ -186,7 +195,7 @@ export function Shielded() {
             ({ index, n: number, address: target, skipped } = fresh);
         }
         const tip = await chain.head().then(h => h.finalized).catch(() => null);
-        const spends = selectNotes50(view.notes, outMicro + FEE50) ?? [];
+        const spends = selectNotes50(view.notes, outMicro + (fee ?? 0)) ?? [];
         const warnings = exitWarnings50({ state: view.state, height: tip, spends, amount: outMicro,
             recipient: target, mainAddress: net.own, fresh: exitMode === "fresh" });
         await run("Вывод из пула", [
@@ -194,7 +203,7 @@ export function Shielded() {
             ...(index !== null ? [{ label: "Адрес", value: target, mono: true },
                 { label: "Проверка в сети", value: skipped ? `счёт не использовался (пропущено занятых: ${skipped})` : "счёт не использовался" }] : []),
             { label: "Сумма", value: formatLgn(String(outMicro)) },
-            { label: "Комиссия", value: "0,000783 LGN" },
+            { label: "Комиссия", value: feeText },
         ], () => prepareUnshield50(k, view, view.notes, target, outMicro), false, warnings, height => {
             if (index === null) return;
             keepExit50({ domain: net.domain, index, number, address: target, amount: outMicro, height, at: Date.now() });
@@ -217,58 +226,53 @@ export function Shielded() {
             say(found.length ? `Найдено счетов: ${found.length}.` : "Одноразовых счетов вывода в сети не найдено.");
         } finally { if (valid()) lock(false); }
     }
-    let validTo = false;
-    try { parseAddress50(to); validTo = true; } catch { /* not a shielded address */ }
 
     return html`<div class="screen">
-        <${Card} kind="hero" title="Скрытые платежи · CANDIDATE">
-            <p>Только Testnet D. Внутри пула суммы, отправитель и получатель не публикуются.
-               Пополнение пула и вывод из него видны как обычные переводы. Комиссия каждой операции 0,000783 LGN.</p>
-            <p class="muted small" data-testid="pq-connection">${conn === null ? "Проверяем соединение…"
-                : conn.pq === true ? `Соединение с сайтом постквантовое: ${conn.kex}.`
-                : conn.pq === false ? `Соединение с сайтом классическое (${conn.kex}). Обновите браузер, чтобы обмен ключами был постквантовым.`
-                : "Тип обмена ключами с сайтом проверить не удалось."}
-               IP-адрес видит Cloudflare. Чтобы его скрыть, откройте сайт в Tor Browser на уровне безопасности «Стандартный»: Cloudflare сам отдаёт ему onion-адрес.</p>
+        <${Card} kind="hero" title="Анонимный баланс · CANDIDATE">
+            <p>Только Testnet D. Анонимные переводы не показывают в блокчейне сумму, отправителя и получателя.
+               Пополнение анонимного баланса и вывод из него видны как обычные переводы. Комиссия операции: ${feeText}.</p>
+            <${Connection504} conn=${conn} />
             ${status && html`<p role="status">${status}</p>`}
             ${error && html`<${Notice} kind="error">${error}<//>`}
             ${view && html`
                 <div class="balance-headline"><span class="balance-amount">${formatLgn(String(view.balance))}</span></div>
-                <p>Скрытых нот: ${free.length}. Всего нот в пуле: ${view.count}, операций: ${Number.isSafeInteger(ops) ? ops : "—"}.</p>
-                ${Number.isSafeInteger(ops) && ops < MIN_OPS50 && html`<${Notice} kind="warn">В пуле пока мало операций (${ops}).
-                    Пока участников мало, вход и выход можно сопоставить по суммам и времени. Пользуйтесь круглыми суммами
-                    и не выводите сразу после пополнения.<//>`}
-                ${free.length > 0 && html`<details><summary>Ваши скрытые ноты и заметки</summary>
+                ${buildable50(view) && html`<${Notice} kind="warn">${buildable50(view)}<//>`}
+                ${Number.isSafeInteger(ops) && ops < MIN_OPS50 && html`<p data-testid="small-pool">Анонимных операций в сети пока мало
+                    (${ops} ${plural50(ops, OPS)}): пополняйте заранее и круглыми суммами.</p>`}
+                <details data-testid="pool-details"><summary>Подробнее о пуле</summary>
+                    <p>Частей вашего анонимного баланса (нот): ${free.length}. Всего нот в пуле: ${view.count}, операций: ${Number.isSafeInteger(ops) ? ops : "—"}.</p>
+                    <p>Пока участников мало, вход и выход можно сопоставить по суммам и времени. Пользуйтесь круглыми суммами
+                       и не выводите сразу после пополнения.</p>
+                </details>
+                ${free.length > 0 && html`<details><summary>Поступления и сообщения</summary>
                     <ul>${free.map(n => html`<li key=${n.index}>${formatLgn(String(n.value))}, блок ${n.height}${n.memo
-                        ? html`. Заметка отправителя (не проверяется сетью): «${n.memo}»` : ""}</li>`)}</ul>
+                        ? html`. Сообщение отправителя (не проверяется сетью): «${n.memo}»` : ""}</li>`)}</ul>
                 </details>`}`}
-            ${k && html`<details><summary>Скрытый адрес для получения</summary>
-                <p>Адрес содержит открытые ключи X25519 и ML-KEM-768 для шифрования нот.</p>
+            ${k && html`<details><summary>Анонимный адрес для получения</summary>
+                <p>Адрес постоянный. Он содержит открытые ключи X25519 и ML-KEM-768 для шифрования поступлений.</p>
                 <code class="rid-full">${k.address.slice(0, 48)}…</code>
-                <${CopyPill} text=${k.address} label="Скопировать скрытый адрес" />
+                <${CopyPill} text=${k.address} label="Скопировать анонимный адрес" />
             </details>`}
             <${Button} kind="secondary" disabled=${busy} onClick=${() => rescan().catch(e => fail(e.message))}>Обновить<//>
             <${Button} kind="secondary" disabled=${busy} onClick=${() => setRoute("/dashboard")}>Назад<//>
         <//>
-        <${Card} title="Скрыть LGN">
-            <p>Сумма уйдёт с вашего адреса lrbpq2 на разовый адрес депозита и превратится в скрытую ноту.</p>
+        <${Card} title="Пополнить анонимный баланс">
+            <p>Сумма перейдёт с вашего открытого баланса. Пополнение видно всем, поэтому безопаснее пополнять заранее,
+               круглой суммой, а отправлять позже.</p>
             ${field("Сумма, LGN", shieldAmount, setShieldAmount, busy, "decimal")}
-            <${Button} disabled=${busy || !shieldMicro || shieldMicro <= FEE50} onClick=${() => run("Скрыть LGN", [
+            <${Button} disabled=${busy || !shieldMicro || !fee || shieldMicro <= fee} onClick=${() => run("Пополнить анонимный баланс", [
                 { label: "Сумма", value: formatLgn(String(shieldMicro)) },
-                { label: "В скрытой ноте", value: formatLgn(String(shieldMicro - FEE50)) },
-                { label: "Комиссии", value: "0,000783 LGN за перевод на депозит и 0,000783 LGN из пула" },
-            ], () => prepareShield50(k, view, shieldMicro), true, shieldWarnings50({ state: view?.state, amount: shieldMicro }))}>Скрыть<//>
+                { label: "Поступит на анонимный баланс", value: formatLgn(String(shieldMicro - fee)) },
+                { label: "Комиссии", value: `${formatLgn(String(FEE_STANDARD))} за перевод в пул и ${feeText} за зачисление` },
+                { label: "Спишется с открытого баланса", value: formatLgn(String(shieldMicro + FEE_STANDARD)) },
+            ], () => prepareShield50(k, view, shieldMicro), true, shieldWarnings50({ state: view?.state, amount: shieldMicro }))}>Пополнить<//>
         <//>
-        <${Card} title="Скрытый перевод">
-            ${field("Скрытый адрес получателя (lrbz50.)", to, setTo, busy)}
-            ${field("Сумма, LGN", amount, setAmount, busy, "decimal")}
-            ${field("Заметка (до 39 байт, видна только получателю)", memo, setMemo, busy)}
-            <${Button} disabled=${busy || !validTo || !sendMicro} onClick=${() => run("Скрытый перевод", [
-                { label: "Получатель", value: to.slice(0, 24) + "…" },
-                { label: "Сумма", value: formatLgn(String(sendMicro)) },
-                { label: "Комиссия", value: "0,000783 LGN" },
-            ], () => prepareTransfer50(k, view, view.notes, to, sendMicro, memo))}>Отправить скрыто<//>
+        <${Card} title="Анонимный перевод">
+            <p>Отправляйте анонимно с экрана «Отправить»: вставьте анонимный адрес получателя (lrbz50.…).
+               Если анонимного баланса не хватит, кошелёк сам пополнит его одним подтверждением.</p>
+            <${Button} kind="secondary" disabled=${busy} onClick=${() => setRoute("/send")}>Открыть «Отправить»<//>
         <//>
-        <${Card} title="Вывести на адрес lrbpq2">
+        <${Card} title="Вывести на открытый адрес">
             <p>Сумма и адрес получателя вывода будут видны в блоке.</p>
             <div role="radiogroup" aria-label="Куда вывести">
                 ${[["fresh", "Новый одноразовый счёт этого кошелька (рекомендуется)"], ["main", "Основной адрес"], ["other", "Другой адрес lrbpq2"]]
@@ -280,9 +284,9 @@ export function Shielded() {
             ${exitMode === "other" && field("Адрес lrbpq2", outTo, setOutTo, busy)}
             ${field("Сумма, LGN", outAmount, setOutAmount, busy, "decimal")}
             <${Button} disabled=${busy || !outMicro || !outReady} onClick=${() => unshield().catch(e => fail(e?.message ?? "Вывод не выполнен."))}>Вывести<//>
-            ${free.length >= 2 && html`<${Button} kind="secondary" disabled=${busy} onClick=${() => run("Объединить ноты", [
-                { label: "Ноты", value: "две крупнейшие" }, { label: "Комиссия", value: "0,000783 LGN" },
-            ], () => prepareMerge50(k, view, view.notes))}>Объединить две ноты<//>`}
+            ${free.length >= 2 && html`<${Button} kind="secondary" disabled=${busy} onClick=${() => run("Объединить части баланса", [
+                { label: "Части", value: "две крупнейшие" }, { label: "Комиссия", value: feeText },
+            ], () => prepareMerge50(k, view, view.notes))}>Объединить две части баланса<//>`}
         <//>
         <${Card} title="Защита от сопоставления по времени">
             <label style="display:flex;align-items:center;gap:8px">

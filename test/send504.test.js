@@ -1,0 +1,332 @@
+// Testnet D v50.4: one Send screen — recipient detection, fee totals, payment planning, what a payment reveals,
+// and the one-step top-up + anonymous transfer against the node's own statement code (WASM, real proofs).
+import { describe, it, expect, beforeAll, afterAll } from "vitest";
+import { sha512 } from "@noble/hashes/sha2";
+import * as sig from "../src/crypto/ml_dsa.js";
+import { committedPaymentRid } from "../src/tx.js";
+import { stealthRid } from "../src/once44.js";
+import {
+    keys50, scan50, call50, fee50, buildable50, prepareShield50, prepareTransfer50, FEE50, PREFIX50,
+} from "../src/shielded50.js";
+import { isRound50, MIN_OPS50 } from "../src/privacy50.js";
+import {
+    recipient504, roundUp504, plan504, ordinaryPlan504, feeLine504, feeParts504, operations504, privacy504,
+    visibility504, anonymousMax504, lgn,
+} from "../src/send504.js";
+import { run504, reserved504, usable504 } from "../src/anon504_run.js";
+
+const domain = "ab".repeat(32);
+const FEE = 783;
+const enc = s => new TextEncoder().encode(s);
+const root = tag => {
+    const seed = sha512(enc("seed " + tag)).slice(0, 32);
+    const pair = sig.keygen(sha512(enc("ml " + tag)).slice(0, 32));
+    return { ed25519Seed: seed, mlDsaSk: pair.secretKey, mlDsaPk: pair.publicKey };
+};
+const note = (value, extra = {}) => ({ value, spent: false, height: 1, nf: "nf" + value + (extra.tag ?? ""), ...extra });
+
+// localStorage for remember50/pending50 under node.
+const store = new Map();
+beforeAll(() => {
+    globalThis.localStorage = { getItem: k => store.get(k) ?? null, setItem: (k, v) => store.set(k, String(v)), removeItem: k => store.delete(k) };
+});
+afterAll(() => { delete globalThis.localStorage; });
+
+describe("send504 recipient detection", () => {
+    let alice;
+    beforeAll(async () => { alice = await keys50(root("alice"), domain); });
+    it("tells the three address kinds apart", async () => {
+        const { ed25519 } = await import("@noble/curves/ed25519");
+        const r = root("bob");
+        const rid = committedPaymentRid(ed25519.getPublicKey(r.ed25519Seed), r.mlDsaPk);
+        expect(recipient504(rid, domain)).toEqual({ kind: "ordinary", address: rid });
+        expect(recipient504("  " + rid + "\n", domain).kind).toBe("ordinary");
+        const once = stealthRid(rid, domain);
+        expect(recipient504(once, domain)).toEqual({ kind: "stealth", address: rid, raw: once });
+        expect(recipient504(alice.address, domain)).toEqual({ kind: "anonymous", address: alice.address });
+        expect(recipient504("", domain)).toEqual({ kind: "empty" });
+        expect(recipient504(undefined, domain)).toEqual({ kind: "empty" });
+    });
+    it("explains broken or foreign input in plain words", async () => {
+        const bad = alice.address.slice(0, 40) + (alice.address[40] === "A" ? "B" : "A") + alice.address.slice(41);
+        const z = recipient504(bad, domain);
+        expect(z.kind).toBe("invalid");
+        expect(z.error).toMatch(/Скопируйте адрес целиком/);
+        expect(recipient504(alice.address.slice(0, 100), domain).kind).toBe("invalid");
+        expect(recipient504("lrbpq2_abc", domain)).toMatchObject({ kind: "invalid", error: expect.stringMatching(/lrbpq2_ повреждён/) });
+        const { ed25519 } = await import("@noble/curves/ed25519");
+        const r = root("carol");
+        const rid = committedPaymentRid(ed25519.getPublicKey(r.ed25519Seed), r.mlDsaPk);
+        const foreign = stealthRid(rid, "cd".repeat(32));
+        expect(recipient504(foreign, domain)).toMatchObject({ kind: "invalid", error: expect.stringMatching(/Стелс-RID повреждён/) });
+        expect(recipient504("hello", domain)).toMatchObject({ kind: "invalid", error: expect.stringMatching(/lrbz50\./) });
+    });
+    it("describes what each kind shows publicly", () => {
+        expect(visibility504("anonymous", true)).toMatch(/не будут видны/);
+        expect(visibility504("ordinary", false)).toMatch(/оба адреса будут видны/);
+        expect(visibility504("ordinary", true)).toMatch(/ваш адрес не будет виден, сумма и получатель — будут/);
+        expect(visibility504("stealth", false)).toMatch(/видны в блоке/);
+        expect(visibility504("empty", false)).toMatch(/lrbpq2_.*lrbz50.*lrbs1_/);
+    });
+});
+
+describe("send504 amounts and fees", () => {
+    it("rounds a top-up up to two significant digits", () => {
+        expect(roundUp504(501_566)).toBe(510_000);
+        expect(roundUp504(2_001_566)).toBe(2_100_000);
+        expect(roundUp504(99)).toBe(99);
+        expect(roundUp504(101)).toBe(110);
+        expect(roundUp504(510_000)).toBe(510_000);
+        expect(roundUp504(0)).toBe(null);
+        for (const v of [1, 7, 123, 4567, 98_765, 1_234_567, 9_999_999, 2 ** 40 + 3]) {
+            const r = roundUp504(v);
+            expect(isRound50(r)).toBe(true);
+            expect(r).toBeGreaterThanOrEqual(v);
+            expect(r - 10 ** Math.max(0, String(r).length - 2)).toBeLessThan(v); // the smallest round amount above
+        }
+    });
+    it("reads the shielded fee from the network state and refuses to build for another fee", () => {
+        expect(fee50({ fee: 783 })).toBe(783);
+        expect(fee50({ fee: 7830 })).toBe(7830);
+        for (const f of [0, -1, 1.5, "783", null, 2_000_000]) expect(fee50({ fee: f })).toBe(null);
+        expect(buildable50({ state: { fee: FEE50 } })).toBe(null);
+        expect(buildable50({ state: { fee: 7830 } })).toMatch(/0,00783 LGN.*0,000783 LGN.*обновления кошелька/);
+        expect(buildable50({ state: {} })).toMatch(/не сообщила комиссию/);
+    });
+    it("plans an ordinary payment", () => {
+        const p = ordinaryPlan504({ amount: 1_000_000, openBalance: 2_000_000, fee: FEE });
+        expect(p).toMatchObject({ ok: true, fromOpen: 1_000_783, fee: { total: FEE } });
+        expect(feeLine504(p)).toBe("Комиссия 0,000783 LGN");
+        expect(feeParts504(p)).toEqual(["обычный перевод: 0,000783 LGN"]);
+        expect(ordinaryPlan504({ amount: 1_000_000, openBalance: 1_000_000, fee: FEE }).ok).toBe(false);
+    });
+});
+
+describe("send504 anonymous plans", () => {
+    const base = { ordinaryFee: FEE, shieldedFee: FEE, openBalance: 10_000_000 };
+    it("pays from the anonymous balance in one operation when it can", () => {
+        const p = plan504({ ...base, final: "transfer", amount: 500_000, notes: [note(1_999_217)] });
+        expect(p).toMatchObject({ ok: true, steps: [{ kind: "transfer" }], topUp: 0, fromOpen: 0,
+            fromAnonymous: 500_783, anonymousAfter: 1_498_434, fee: { ordinary: 0, shielded: FEE, total: FEE } });
+        expect(operations504(p)).toBe(1);
+        expect(feeLine504(p)).toBe("Комиссия 0,000783 LGN");
+        const two = plan504({ ...base, final: "transfer", amount: 500_000, notes: [note(300_000), note(300_000, { tag: "b" })] });
+        expect(two.steps).toEqual([{ kind: "transfer" }]);
+        expect(two.anonymousAfter).toBe(600_000 - 500_783);
+    });
+    it("merges once when the balance is enough but in more than two parts", () => {
+        const notes = [note(300_000, { tag: "a" }), note(300_000, { tag: "b" }), note(300_000, { tag: "c" })];
+        const p = plan504({ ...base, final: "transfer", amount: 700_000, notes });
+        expect(p.steps).toEqual([{ kind: "merge" }, { kind: "transfer" }]);
+        expect(p).toMatchObject({ topUp: 0, fromOpen: 0, fee: { ordinary: 0, shielded: 2 * FEE, total: 2 * FEE },
+            anonymousAfter: 900_000 - 700_000 - 2 * FEE, fromAnonymous: 700_000 + 2 * FEE });
+        expect(feeLine504(p)).toBe("Комиссия 0,001566 LGN (2 операции)");
+    });
+    it("tops up from the open balance with a round public amount, in one plan", () => {
+        const p = plan504({ ...base, final: "transfer", amount: 500_000, notes: [] });
+        expect(p).toMatchObject({ ok: true, steps: [{ kind: "shield", value: 510_000 }, { kind: "transfer" }], topUp: 510_000,
+            fromOpen: 510_783, fromAnonymous: null, anonymousAfter: 8_434, fee: { ordinary: FEE, shielded: 2 * FEE, total: 3 * FEE } });
+        expect(operations504(p)).toBe(3);
+        expect(feeLine504(p)).toBe("Комиссия 0,002349 LGN (3 операции)");
+        expect(feeParts504(p)).toEqual([
+            "перевод 0,51 LGN с открытого баланса в анонимный пул: 0,000783 LGN",
+            "зачисление на анонимный баланс: 0,000783 LGN",
+            "анонимный перевод: 0,000783 LGN",
+        ]);
+        // paired with the largest anonymous part: only the shortfall is topped up
+        const q = plan504({ ...base, final: "transfer", amount: 500_000, notes: [note(300_000)] });
+        expect(q.steps[0]).toEqual({ kind: "shield", value: 210_000 });
+        expect(q.anonymousAfter).toBe(300_000 + 210_000 - 500_000 - 2 * FEE);
+    });
+    it("falls back to the exact top-up when the round one does not fit, and refuses when nothing fits", () => {
+        const exact = 500_000 + 2 * FEE;
+        const p = plan504({ ...base, openBalance: exact + FEE, final: "transfer", amount: 500_000, notes: [] });
+        expect(p.steps[0]).toEqual({ kind: "shield", value: exact });
+        expect(p.anonymousAfter).toBe(0);
+        const no = plan504({ ...base, openBalance: exact + FEE - 1, final: "transfer", amount: 500_000, notes: [] });
+        expect(no).toMatchObject({ ok: false, reason: "open" });
+        expect(no.message).toMatch(/Не хватает средств/);
+        expect(plan504({ ...base, final: "transfer", amount: 0, notes: [] })).toMatchObject({ ok: false, reason: "amount" });
+        expect(plan504({ ...base, openBalance: null, final: "transfer", amount: 5, notes: [] })).toMatchObject({ ok: false, reason: "open-unknown" });
+        // the open balance is not needed when the anonymous balance is enough
+        expect(plan504({ ...base, openBalance: null, final: "transfer", amount: 5, notes: [note(1000)] }).ok).toBe(true);
+        expect(plan504({ ...base, shieldedFee: null, final: "transfer", amount: 5, notes: [] })).toMatchObject({ ok: false, reason: "fee" });
+    });
+    it("follows a changed network fee (LRB51 plans 10x) without code changes", () => {
+        const f = 7830;
+        const direct = plan504({ ...base, shieldedFee: f, final: "transfer", amount: 500_000, notes: [note(1_000_000)] });
+        expect(direct.fee.total).toBe(f);
+        expect(direct.fromAnonymous).toBe(500_000 + f);
+        const top = plan504({ ...base, shieldedFee: f, final: "unshield", amount: 500_000, notes: [] });
+        expect(top.fee).toEqual({ ordinary: FEE, shielded: 2 * f, total: FEE + 2 * f });
+        expect(top.steps[0].value).toBe(roundUp504(500_000 + 2 * f));
+        expect(feeLine504(top)).toBe("Комиссия 0,016443 LGN (3 операции)");
+        expect(anonymousMax504([note(100_000), note(50_000, { tag: "x" }), note(10)], f)).toBe(150_000 - f);
+    });
+    it("plans a withdrawal to an ordinary address the same way", () => {
+        const p = plan504({ ...base, final: "unshield", amount: 200_000, notes: [note(500_000)] });
+        expect(p.steps).toEqual([{ kind: "unshield" }]);
+        expect(feeParts504(p)).toEqual(["перевод из анонимного пула на обычный адрес: 0,000783 LGN"]);
+    });
+    it("leaves parts out that a kept operation already spends", () => {
+        store.clear();
+        store.set("logos-shielded50-pending", JSON.stringify([{ domain, op: { nf: ["nf1000000", "x"] }, kind: "transfer", at: 1 }]));
+        const view = { notes: [note(1_000_000), note(400_000)], balance: 1_400_000 };
+        const usable = usable504(view, reserved504(domain));
+        expect(usable.balance).toBe(400_000);
+        expect(usable.notes.find(n => n.value === 1_000_000)).toMatchObject({ spent: true, reserved: true });
+        store.clear();
+    });
+});
+
+describe("send504 privacy lines", () => {
+    const big = { ops: MIN_OPS50 + 1, fee: FEE };
+    const base = { ordinaryFee: FEE, shieldedFee: FEE, openBalance: 10_000_000 };
+    it("says nothing extra for an anonymous transfer from the anonymous balance in a large pool", () => {
+        const p = plan504({ ...base, final: "transfer", amount: 500_000, notes: [note(2_000_000)] });
+        expect(privacy504(p, { state: big })).toEqual({ line: null, details: [], linkable: false });
+    });
+    it("mentions a small pool only under 'подробнее', with correct plurals", () => {
+        const p = plan504({ ...base, final: "transfer", amount: 500_000, notes: [note(2_000_000)] });
+        const r = privacy504(p, { state: { ops: 3, fee: FEE } });
+        expect(r.line).toBe(null);
+        expect(r.details.join(" ")).toMatch(/пока 3 операции\./);
+    });
+    it("flags a top-up followed by the transfer as linkable by time and offers the delay", () => {
+        const p = plan504({ ...base, final: "transfer", amount: 500_000, notes: [] });
+        const now = privacy504(p, { state: big });
+        expect(now.linkable).toBe(true);
+        expect(now.line).toBe("Пополнение видно всем: перевод сразу после него можно связать с вами по времени.");
+        expect(now.details.join(" ")).toMatch(/заранее/);
+        const later = privacy504(p, { state: big, delay: true });
+        expect(later.linkable).toBe(false);
+        expect(later.line).toMatch(/1–15 минут/);
+        // the round top-up of 0,51 LGN raises no amount warning; an exact one does
+        expect(now.details.join(" ")).not.toMatch(/Сумма пополнения/);
+        const exact = plan504({ ...base, openBalance: 501_566 + FEE, final: "transfer", amount: 500_000, notes: [] });
+        expect(privacy504(exact, { state: big }).details.join(" ")).toMatch(/Сумма пополнения 0,501566 LGN видна всем/);
+    });
+    it("says plainly that a withdrawal shows amount and recipient, with the v50.3 checks under 'подробнее'", () => {
+        const p = plan504({ ...base, final: "unshield", amount: 123_457, notes: [note(500_000, { height: 995 })] });
+        const r = privacy504(p, { state: big, height: 1000, notes: [note(500_000, { height: 995 })], recipient: "lrbpq2_x", mainAddress: "lrbpq2_me" });
+        expect(r.line).toBe("Сумма и получатель будут видны всем, ваш адрес — нет.");
+        const text = r.details.join(" ");
+        expect(text).toMatch(/необычная/);
+        expect(text).toMatch(/5 блоков назад/);
+        expect(text).not.toMatch(/Адрес получателя виден всем/);
+        const own = privacy504(p, { state: big, height: 1000, notes: [note(500_000, { height: 995 })], recipient: "lrbpq2_me", mainAddress: "lrbpq2_me" });
+        expect(own.details.join(" ")).toMatch(/основной адрес/);
+    });
+    it("formats amounts with a decimal comma", () => {
+        expect(lgn(510_000)).toBe("0,51 LGN");
+        expect(lgn(2_000_000)).toBe("2 LGN");
+        expect(lgn(783)).toBe("0,000783 LGN");
+    });
+});
+
+// In-memory node: leaves and nullifiers as stored by the node; a shield waits for its public deposit.
+function lab(fee = FEE50) {
+    const leaves = [], nfs = new Map(), queued = new Map(), posts = [], replies = [];
+    let height = 10, failTransfers = false;
+    const include = async op => {
+        const v = await call50(7, { network: domain, op });
+        if (!v.ok) throw Object.assign(new Error(v.reason), { status: 422, body: { status: "invalid", reason: v.reason } });
+        height++;
+        for (const n of op.nf) { if (nfs.has(n)) throw Object.assign(new Error("spent"), { status: 409, body: { status: "spent" } }); nfs.set(n, height); }
+        for (let j = 0; j < 2; j++) leaves.push({ index: leaves.length, cm: op.cm[j], enc: op.enc[j], nf: op.nf, j, height });
+        return v;
+    };
+    const chain = {
+        async shieldedState() {
+            const { root } = await call50(5, { leaves: leaves.map(l => l.cm) });
+            return { enabled: true, count: leaves.length, root, fee, ops: Math.floor(leaves.length / 2) };
+        },
+        async shieldedLeaves(from, limit) { return { from, leaves: leaves.slice(from, from + limit) }; },
+        async shieldedNullifier(nf) { return { spent: nfs.get(nf) ?? null }; },
+        async shieldedSubmit(op) {
+            posts.push(op);
+            const v = await call50(7, { network: domain, op });
+            if (!v.ok) throw Object.assign(new Error(v.reason), { status: 422, body: { status: "invalid", reason: v.reason } });
+            if (v.kind === "shield") {
+                queued.set(v.deposit, op);
+                replies.push({ status: "queued", deposit: v.deposit, deposit_balance: "0", kind: "shield" });
+                return replies.at(-1);
+            }
+            if (failTransfers) throw Object.assign(new Error("busy"), { status: 503, body: { status: "busy" } });
+            await include(op);
+            return { status: "queued", deposit: null, kind: v.kind };
+        },
+    };
+    const pay = async (deposit, amount) => {
+        const op = queued.get(deposit);
+        if (!op || BigInt(op.pub_in) !== amount) throw new Error("wrong deposit");
+        queued.delete(deposit);
+        await include(op);
+        return "txid";
+    };
+    return { chain, pay, posts, replies, leaves, failTransfers: v => { failTransfers = v; } };
+}
+
+describe("send504 one-step top-up and anonymous transfer (real proofs)", () => {
+    let alice, bob;
+    beforeAll(async () => { alice = await keys50(root("alice"), domain); bob = await keys50(root("bob"), domain); });
+
+    it("tops up and transfers with one plan, one progress line and the random delay before the transfer", async () => {
+        store.clear();
+        const node = lab();
+        const view = await scan50(node.chain, alice);
+        expect(view.fee).toBe(FEE50);
+        const plan = plan504({ final: "transfer", amount: 300_000, notes: view.notes, openBalance: 5_000_000, ordinaryFee: FEE, shieldedFee: view.fee });
+        expect(plan.steps).toEqual([{ kind: "shield", value: 310_000 }, { kind: "transfer" }]);
+        const paid = [], progress = [];
+        const r = await run504({ chain: node.chain, keys: alice, plan, to: bob.address, memo: "за чай", delay: true, delayMs: () => 1200,
+            pay: async (d, a) => { paid.push([d, a]); return node.pay(d, a); }, onProgress: p => progress.push(p),
+            settleOptions: { everyMs: 5 } });
+        expect(r.heights.length).toBe(2);
+        expect(r.heights[1]).toBeGreaterThan(r.heights[0]);
+        expect(paid).toEqual([[node.replies[0].deposit, 310_000n]]);
+        expect(node.replies[0].deposit).toMatch(/^lrbpq2_/);
+        expect(node.posts.length).toBe(2);
+        const texts = progress.map(p => p.text);
+        expect(texts[0]).toMatch(/^Шаг 1 из 2: /);
+        expect(texts.some(t => t.startsWith("Шаг 1 из 2: переводим 0,31 LGN с открытого баланса"))).toBe(true);
+        expect(texts.some(t => /^Шаг 2 из 2: случайная задержка: перевод уйдёт через \d+ с\./.test(t))).toBe(true);
+        expect(texts.some(t => t === "Шаг 2 из 2: ждём включения перевода в блок…")).toBe(true);
+        // the delay comes after the top-up is in a block and before the transfer is sent
+        const delayAt = texts.findIndex(t => t.includes("случайная задержка"));
+        expect(texts.slice(0, delayAt).some(t => t.includes("ждём включения пополнения"))).toBe(true);
+        expect(r.view.balance).toBe(plan.anonymousAfter);
+        const vb = await scan50(node.chain, bob);
+        expect(vb.balance).toBe(300_000);
+        expect(vb.notes[0].memo).toBe("за чай");
+        expect(store.get("logos-shielded50-pending")).toBe("[]");
+    }, 180_000);
+
+    it("says that the top-up is done when the transfer after it fails", async () => {
+        store.clear();
+        const node = lab();
+        const view = await scan50(node.chain, alice);
+        const plan = plan504({ final: "transfer", amount: 100_000, notes: view.notes, openBalance: 5_000_000, ordinaryFee: FEE, shieldedFee: view.fee });
+        expect(plan.steps[0]).toEqual({ kind: "shield", value: 110_000 });
+        let calls = 0;
+        const pay = async (d, a) => { calls++; const x = await node.pay(d, a); node.failTransfers(true); return x; };
+        await expect(run504({ chain: node.chain, keys: alice, plan, to: bob.address, pay, settleOptions: { everyMs: 5 } }))
+            .rejects.toThrow(/^Пополнение выполнено: 0,109217 LGN теперь на анонимном балансе\. Перевод не отправлен: Узел не принял операцию/);
+        expect(calls).toBe(1);
+        const after = await scan50(node.chain, alice);
+        expect(after.balance).toBe(110_000 - FEE50);
+        // the built transfer stays on the device for "Отправить повторно"
+        expect(JSON.parse(store.get("logos-shielded50-pending")).map(p => p.kind)).toEqual(["transfer"]);
+    }, 180_000);
+
+    it("reads a pool with another fee, shows it, and builds nothing for it", async () => {
+        const node = lab(7830);
+        const view = await scan50(node.chain, alice);
+        expect(view.fee).toBe(7830);
+        expect(buildable50(view)).toMatch(/0,00783 LGN/);
+        await expect(prepareShield50(alice, view, 1_000_000)).rejects.toThrow(/обновления кошелька/);
+        await expect(prepareTransfer50(alice, view, [], bob.address, 5)).rejects.toThrow(/обновления кошелька/);
+        expect(view.state.fee).toBe(7830);
+        expect(PREFIX50).toBe("lrbz50.");
+    }, 60_000);
+});

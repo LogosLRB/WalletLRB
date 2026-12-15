@@ -28,6 +28,17 @@ import {
 import { WalletUpdate } from "../WalletUpdate.js";
 import { confirmAction } from "../verify.js";
 import { checkedRecipient, paymentAddress, paymentAddressCode } from "../../payment_recipient.js";
+import { useAnon504, runAnon504, clearJob504, loadAnon504 } from "../anon504.js";
+import {
+    recipient504, plan504, privacy504, feeLine504, feeParts504, visibility504, anonymousMax504, operations504,
+} from "../../send504.js";
+import { buildable50, MAX50 } from "../../shielded50.js";
+import { plural50 } from "../../privacy50.js";
+import { Connection504 } from "../Connection504.js";
+
+const listOf504 = items => html`<ul>${items.map((t, i) => html`<li key=${i}>${t}</li>`)}</ul>`;
+const shortAnon504 = a => a.slice(0, 18) + "…" + a.slice(-10);
+const memoBytes504 = m => new TextEncoder().encode(m).length;
 
 const EXPLORER_BASE = "https://logosblockchain.com/explorer/";
 
@@ -161,6 +172,96 @@ export function Send({ single = null, initialRecipient = "" } = {}) {
     }, [hybrid, fromRid, app.chain, okTxid, initialRecipient, ordinaryD && receipt?.state === "verified"]);
     const networkFee = BigInt(feeForTier(DEFAULT_FEE_TIER));
     const maxSend = balanceMicro === null ? null : transferableBalance(balanceMicro, networkFee);
+
+    // ── v50.4: anonymous payments on the same screen ──
+    const shielded504 = mainForm && import.meta.env?.VITE_LOGOS_SHIELDED50 === "1";
+    const anon = useAnon504({ load: shielded504 });
+    const [anonChoice, setAnonChoice] = useState(false);
+    const [memo, setMemo] = useState("");
+    const [delayOn, setDelayOn] = useState(false);
+    const target = mainForm ? recipient504(recipient, app.chain?.paymentNetworkDomain) : null;
+    const anonReady = shielded504 && (anon.status === "ready" || anon.status === "refreshing") && !!anon.view;
+    const anonymous = shielded504 && (target?.kind === "anonymous" || (target?.kind === "ordinary" && anonChoice));
+    const amountMicro504 = anonymous ? parseLgnInput(amountLgn) : null;
+    const amount504 = amountMicro504 != null && amountMicro504 > 0n && amountMicro504 <= BigInt(MAX50) ? Number(amountMicro504) : null;
+    const buildIssue = anonymous && anonReady ? buildable50(anon.view) : null;
+    const plan = anonymous && anonReady && amount504 ? plan504({
+        final: target.kind === "anonymous" ? "transfer" : "unshield", amount: amount504, notes: anon.view.notes,
+        openBalance: balanceMicro != null ? Number(balanceMicro) : null, ordinaryFee: Number(networkFee), shieldedFee: anon.fee,
+    }) : null;
+    const privacy = plan?.ok ? privacy504(plan, { state: anon.view.state, height: app.head?.finalized, notes: anon.view.notes,
+        recipient: target.address, mainAddress: fromRid, delay: delayOn }) : null;
+    const privacyDetails = privacy ? [...privacy.details, ...(anon.conn?.pq === false
+        ? [`Соединение браузера с сайтом использует классический обмен ключами (${anon.conn.kex}). Записанный сейчас трафик будущий квантовый компьютер сможет расшифровать и узнать, с какого IP отправлен перевод. Обновите браузер: Chrome 131+, Firefox 132+, Safari 26+.`]
+        : [])] : [];
+    const anonMax = anonReady ? anonymousMax504(anon.view.notes, anon.fee ?? 0) : 0;
+    const job = shielded504 ? anon.job : null;
+    // After an anonymous payment (or its failure) the open balance may have changed (top-up): read it again.
+    useEffect(() => {
+        if (job?.done || job?.error) { setHybridBalance(null); setAppState({ head: null }); reload(i => i + 1); }
+    }, [job?.done, job?.error]);
+
+    async function submitAnonymous() {
+        if (active.current || job?.running) return;
+        setErr(null);
+        clearJob504();
+        if (!app.chain || !app.session || !app.head || !fromRid) { setErr("Дождитесь получения параметров сети."); return; }
+        if (!anonReady) {
+            setErr(anon.status === "nowasm" ? "Браузер отключил WebAssembly: анонимные переводы недоступны."
+                : anon.status === "error" ? "Анонимный баланс не проверен: " + anon.error : "Анонимный баланс ещё проверяется. Подождите несколько секунд.");
+            return;
+        }
+        if (buildIssue) { setErr(buildIssue); return; }
+        if (target.kind === "ordinary" && target.address === fromRid) { setErr("Адрес получателя должен отличаться от вашего адреса."); return; }
+        if (!amount504) { setErr("Укажите сумму больше нуля, не больше 6 знаков после запятой."); return; }
+        if (target.kind === "anonymous" && memoBytes504(memo) > 39) { setErr("Сообщение слишком длинное: не больше 39 байт (около 19 русских букв)."); return; }
+        if (!plan?.ok) { setErr(plan?.message ?? "Перевод невозможен."); return; }
+        const ops = operations504(plan);
+        const fields = [
+            { label: "Получатель", value: target.kind === "anonymous" ? shortAnon504(target.address) : target.address, mono: true },
+            { label: "Код сверки адреса", value: paymentAddressCode(target.address), mono: true },
+            { label: "Сумма", value: formatLgn(plan.amount) },
+            ...(target.kind === "anonymous" && memo ? [{ label: "Сообщение", value: memo }] : []),
+            ...(plan.topUp ? [{ label: "Пополнение анонимного баланса", value: formatLgn(plan.topUp) }] : []),
+            { label: "Комиссия", value: formatLgn(plan.fee.total) + (ops > 1 ? ` (${ops} ${plural50(ops, ["операция", "операции", "операций"])})` : "") },
+            ...(plan.fromOpen ? [{ label: "Спишется с открытого баланса", value: formatLgn(plan.fromOpen) }] : []),
+            ...(plan.fromAnonymous ? [{ label: "Спишется с анонимного баланса", value: formatLgn(plan.fromAnonymous) }] : []),
+            { label: "Останется на анонимном балансе", value: formatLgn(plan.anonymousAfter) },
+            { label: "Когда", value: delayOn ? "в случайный момент через 1–15 минут" : "сразу" },
+        ];
+        const note = html`<p>${visibility504(target.kind, true)}</p>
+            ${privacy.line && html`<p data-testid="confirm-privacy">${privacy.line}</p>`}
+            ${privacyDetails.length > 0 && html`<details><summary>Что может связать перевод с вами: подробнее</summary>${listOf504(privacyDetails)}</details>`}
+            <details><summary>Из чего складывается комиссия</summary>${listOf504(feeParts504(plan, formatLgn))}</details>`;
+        const ok = await confirmAction({
+            kind: target.kind === "anonymous" ? "Анонимный перевод" : "Анонимный перевод на обычный адрес",
+            fields, note, noteKind: privacy.line || privacyDetails.length ? "warn" : "info",
+            confirmLabel: "Отправить анонимно", cancelLabel: "Отмена",
+        });
+        if (!ok) return;
+        const session = app.session, chain = app.chain;
+        if (getAppState().session !== session || getAppState().chain !== chain || session.locked) {
+            setErr("Кошелёк или подключение изменились. Подтвердите перевод заново.");
+            return;
+        }
+        active.current = true;
+        setBusy(true);
+        try {
+            await runAnon504({
+                plan, to: target.address, memo: target.kind === "anonymous" ? memo : "", delay: delayOn,
+                pay: (deposit, value) => sendCommittedValue(chain, session.secrets, {
+                    confirmedDomain: chain.paymentNetworkDomain, from: fromRid, to: deposit, amount: value, fee: networkFee,
+                    stillCurrent: () => getAppState().session === session && getAppState().chain === chain && !session.locked,
+                }),
+            });
+            if (mounted.current) { setAmountLgn(""); setMemo(""); setRecipient(""); setAnonChoice(false); }
+        } catch (e) {
+            if (mounted.current) setErr(e?.message ?? String(e));
+        } finally {
+            active.current = false;
+            if (mounted.current) setBusy(false);
+        }
+    }
 
     function parseLgnInput(s) {
         // "1" / "1.5" / ".25" → micro-LGN BigInt. Reject negatives,
@@ -456,15 +557,21 @@ export function Send({ single = null, initialRecipient = "" } = {}) {
                 Прежний счёт раскрывает открытый ключ. Для этого режима нет привязки подписи к сети.
             <//>`}
             <p class="balance-line">
-                ${initialRecipient ? "Баланс будет запрошен после подтверждения." : "Доступно " + formatLgn(balanceMicro)}
+                ${initialRecipient ? "Баланс будет запрошен после подтверждения." : (shielded504 ? "Открытый баланс: " : "Доступно ") + formatLgn(balanceMicro)}
             </p>
+            ${shielded504 && anon.status !== "off" && html`<p class="balance-line-anon" data-testid="send-anon-balance">Анонимный баланс: ${
+                anon.status === "nowasm" ? "недоступен в этом браузере" : anon.balance != null ? formatLgn(anon.balance) : "проверяем…"}</p>`}
 
             ${mainForm && html`<div>
-                <p>Комиссия ${formatLgn(networkFee)} · Можно отправить ${formatLgn(maxSend)}</p>
-                <${Button} kind="secondary" disabled=${busy || !maxSend}
-                    onClick=${() => { setAmountLgn(formatLgn(maxSend).replace(/ LGN$/, "")); setErr(null); }}>Вся доступная сумма<//>
+                ${!anonymous && html`<p>Комиссия ${formatLgn(networkFee)} · Можно отправить ${formatLgn(maxSend)}</p>`}
+                ${anonymous
+                    ? html`<${Button} kind="secondary" disabled=${busy || !anonMax}
+                        onClick=${() => { setAmountLgn(formatLgn(anonMax).replace(/ LGN$/, "")); setErr(null); }}>Весь анонимный баланс<//>`
+                    : html`<${Button} kind="secondary" disabled=${busy || !maxSend}
+                        onClick=${() => { setAmountLgn(formatLgn(maxSend).replace(/ LGN$/, "")); setErr(null); }}>Вся доступная сумма<//>`}
                 <${Button} kind="secondary" disabled=${busy} onClick=${() => {
                     setErr(null); setHybridBalance(null); setAppState({ head: null }); reload(i => i + 1);
+                    if (shielded504) loadAnon504({ force: true });
                 }}>Обновить счёт<//>
             </div>`}
 
@@ -480,10 +587,10 @@ export function Send({ single = null, initialRecipient = "" } = {}) {
                 </select>
             </label>`}
             <${Field}
-                label="Получатель (RID)"
+                label=${mainForm ? "Адрес получателя" : "Получатель (RID)"}
                 value=${recipient}
                 onInput=${v => { setRecipient(v); setErr(null); }}
-                placeholder="Введите полный RID"
+                placeholder=${mainForm ? "lrbpq2_…, lrbz50.… или lrbs1_…" : "Введите полный RID"}
                 disabled=${busy || waiting || !!initialRecipient || !!ticket?.once}
                 autocapitalize="off"
                 dir="ltr"
@@ -493,9 +600,17 @@ export function Send({ single = null, initialRecipient = "" } = {}) {
             />
 
             ${mainForm && import.meta.env?.VITE_LOGOS_STEALTH27 === "1" && !ticket && html`
-                <p class="muted small" role="status">${oneRid
-                    ? oneRid.error || "Стелс-RID · разовый адрес. Сумма и адреса в блоке публичны."
-                    : recipient ? "Обычный перевод · адреса и сумма публичны." : "Можно вставить обычный RID или разовый стелс-RID."}</p>`}
+                <p class="muted small" role="status" data-testid="recipient-kind" data-kind=${target.kind}>${target.kind === "invalid"
+                    ? target.error : visibility504(target.kind, anonymous)}</p>`}
+            ${shielded504 && target.kind === "ordinary" && !ticket && html`<div role="radiogroup" aria-label="Как отправить" class="send-mode">
+                <label class="radio"><input type="radio" name="send-mode" value="open" checked=${!anonChoice} disabled=${busy}
+                    onChange=${() => { setAnonChoice(false); setErr(null); }} /> Обычный перевод</label>
+                <label class="radio"><input type="radio" name="send-mode" value="anonymous" checked=${anonChoice}
+                    disabled=${busy || anon.status === "off" || anon.status === "nowasm"}
+                    onChange=${() => { setAnonChoice(true); setErr(null); }} /> Отправить анонимно</label>
+            </div>`}
+            ${shielded504 && target.kind === "stealth" && !ticket && html`<p class="muted small">Для анонимного перевода попросите у получателя
+                его анонимный адрес lrbz50. — он постоянный, новый для каждого платежа не нужен.</p>`}
             ${!once && !contact && paymentAddress(recipient) && html`<details class="payment-contact">
                 <summary>Сохранить контакт</summary>
                 <${Field} label="Имя нового платёжного контакта" value=${contactLabel}
@@ -504,6 +619,10 @@ export function Send({ single = null, initialRecipient = "" } = {}) {
                     onClick=${savePaymentContact}>Проверить и сохранить контакт<//>
             </details>`}
 
+            ${anonymous && target.kind === "anonymous" && html`<${Field}
+                label="Сообщение получателю (необязательно, видно только ему)"
+                value=${memo} onInput=${v => { setMemo(v); setErr(null); }} disabled=${busy} autocomplete="off"
+                error=${memoBytes504(memo) > 39 ? "Не больше 39 байт (около 19 русских букв)." : null} />`}
             <${Field}
                 label="Сумма (LGN)"
                 disabled=${busy}
@@ -551,11 +670,35 @@ export function Send({ single = null, initialRecipient = "" } = {}) {
                 </span>
             </label>`}
 
+            ${anonymous && html`<div class="send-summary" data-testid="anon-summary">
+                ${!anonReady && html`<p role="status">${anon.status === "off" ? "Анонимные переводы в этой сети не включены."
+                    : anon.status === "nowasm" ? "Анонимные переводы недоступны: браузер отключил WebAssembly."
+                    : anon.status === "error" ? "Анонимный баланс не проверен: " + anon.error : "Проверяем анонимный баланс…"}</p>`}
+                ${buildIssue && html`<${Notice} kind="warn">${buildIssue}<//>`}
+                ${plan && !plan.ok && html`<p class="field-err" data-testid="anon-plan-error">${plan.message}</p>`}
+                ${plan?.ok && html`
+                    ${plan.topUp > 0 && html`<p data-testid="anon-topup">Анонимного баланса не хватает: сначала пополним его на
+                        ${" " + formatLgn(plan.topUp)} с открытого баланса, затем отправим. Одно подтверждение.</p>`}
+                    <p data-testid="anon-fee">${feeLine504(plan, formatLgn)} · Всего спишется: ${[
+                        plan.fromOpen ? formatLgn(plan.fromOpen) + " с открытого баланса" : null,
+                        plan.fromAnonymous ? formatLgn(plan.fromAnonymous) + " с анонимного" : null].filter(Boolean).join(", ")}</p>
+                    <details><summary>Из чего складывается комиссия</summary>${listOf504(feeParts504(plan, formatLgn))}</details>
+                    ${privacy.line && html`<p data-testid="anon-privacy">${privacy.line}</p>`}
+                    ${privacyDetails.length > 0 && html`<details data-testid="anon-privacy-details">
+                        <summary>Что может связать перевод с вами: подробнее</summary>${listOf504(privacyDetails)}</details>`}`}
+                <label class="toggle-row"><input type="checkbox" data-testid="anon-delay" checked=${delayOn} disabled=${busy}
+                    onChange=${e => setDelayOn(e.target.checked)} />
+                    <span>Отправить в случайный момент через 1–15 минут: так перевод труднее связать с вами по времени.
+                        Не закрывайте вкладку до отправки.</span></label>
+                <${Connection504} conn=${anon.conn} />
+            </div>`}
+
             ${err ? html`<${Notice} kind="error">${err}<//>` : null}
 
             <div class="btn-stack">
-                <${Button} kind="primary" busy=${busy} disabled=${!fromRid || waiting || !!(ticket && once)} onClick=${submitTx}>
-                    Отправить
+                <${Button} kind="primary" busy=${busy} disabled=${!fromRid || waiting || !!(ticket && once) || (anonymous && !!job?.running)}
+                    onClick=${anonymous ? submitAnonymous : submitTx}>
+                    ${anonymous ? "Отправить анонимно" : "Отправить"}
                 <//>
                 <${Button} kind="secondary" disabled=${busy || !!(ticket && once) || (waiting && !(reported?.ticket === ticket && reported.exhausted))} onClick=${clearForm}>
                     Очистить
@@ -563,6 +706,15 @@ export function Send({ single = null, initialRecipient = "" } = {}) {
             </div>
         <//>
 
+        ${job && html`<${Card} title="Анонимный перевод" kind=${job.done ? "success" : undefined}>
+            ${job.running && html`<p role="status" data-testid="send-progress">${job.text}</p>
+                <progress class="send-progress" max=${job.of} value=${Math.max(0, job.step - 0.5)}></progress>`}
+            ${job.done && html`<p role="status" data-testid="send-done">${job.done.heights.length > 1
+                ? `Готово. Пополнение — в блоке ${job.done.heights[0]}, перевод — в блоке ${job.done.heights.at(-1)}.`
+                : `Готово. Перевод в блоке ${job.done.heights[0]}.`}</p>`}
+            ${job.error && html`<${Notice} kind="error">${job.error}<//>`}
+            ${!job.running && html`<${Button} kind="secondary" onClick=${clearJob504}>Скрыть<//>`}
+        <//>`}
         ${testnet21 && ticket?.domain && html`<p class="muted small">Перед отправкой кошелёк проверил обе подписи отправителя · Ed25519 и ML-DSA-65.</p>`}
         ${ordinaryD && html`<${WalletUpdate} />`}
         ${okTxid ? html`<${Card} title="Статус перевода" kind=${receipt?.state === (testnet21 ? "verified" : "finalized") ? "success" : undefined}>

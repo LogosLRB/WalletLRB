@@ -1321,3 +1321,27 @@ body.theme-light .bottom-nav { background: rgba(255, 255, 255, 0.85); }
     font: inherit; font-size: .9rem; text-decoration: underline; cursor: pointer;
 }
 .once-more > summary { cursor: pointer; padding: 1rem 0; }
+
+/* ─── Testnet D v50.4: two balances, receive addresses, anonymous send ── */
+.balance-pair { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--sp-2); }
+@media (min-width: 28rem) { .balance-pair { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+.balance-box {
+    display: flex; flex-direction: column; gap: 2px;
+    padding: var(--sp-2) var(--sp-3);
+    background: var(--bg-elev); border: 1px solid var(--line); border-radius: 10px;
+}
+.balance-box .balance-headline { font-size: 1.5rem; margin-bottom: 0; }
+.balance-label { color: var(--muted); font-size: .85rem; text-transform: uppercase; letter-spacing: .04em; }
+.balance-anon { color: var(--cyan); }
+.balance-box small { overflow-wrap: anywhere; }
+.balance-line-anon { color: var(--muted); }
+.send-mode { display: flex; flex-wrap: wrap; gap: var(--sp-2); margin-bottom: var(--sp-3); }
+.send-summary {
+    border-left: 3px solid var(--cyan); padding: var(--sp-2) var(--sp-3); margin-bottom: var(--sp-3);
+    background: var(--bg-elev); border-radius: 6px;
+}
+.send-summary > * + * { margin-top: var(--sp-2); }
+.send-summary details > summary, .card details > summary { cursor: pointer; color: var(--muted); }
+.send-progress { width: 100%; accent-color: var(--gold); }
+.qr504 { margin: var(--sp-2) 0; }
+.qr504 svg { display: block; width: 100%; max-width: 22rem; height: auto; border-radius: 6px; }
