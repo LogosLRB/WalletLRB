@@ -147,8 +147,12 @@ export async function freshExit50({ reserve, address, lookup, limit = 64 }) {
 /**
  * Finds the wallet's exit accounts again (after a restore or in another browser): walks the exit range until
  * `gap` unused accounts in a row. Each step asks the gateway for one balance.
+ * v50.4 (fourth review): the gap is RECOVERY_GAP50 = 20. An index is reserved only after the writer, payment and
+ * storage checks passed, so unused indices come only from withdrawals that failed after the reservation; twenty in a
+ * row cover a long run of such failures (five did not).
  */
-export async function recoverExits50({ address, lookup, gap = 5, limit = 512 }) {
+export const RECOVERY_GAP50 = 20;
+export async function recoverExits50({ address, lookup, gap = RECOVERY_GAP50, limit = 512 }) {
     const found = [];
     for (let n = 1, idle = 0; n <= limit && idle < gap; n++) {
         const index = EXIT_BASE50 + n, a = address(index), s = await lookup(a);
@@ -210,10 +214,39 @@ export function exits50(domain) {
     try { return JSON.parse(localStorage.getItem(EXITS) || "[]").filter(e => e?.domain === domain && Number.isSafeInteger(e.index)); }
     catch { return []; }
 }
+/**
+ * v50.4 (fourth review): no global truncation. Each wallet keeps at most EXIT_CAP50 entries; beyond that only the
+ * oldest entries of the same wallet are dropped (they are found again with "Найти выводы в сети"), never another
+ * wallet's. Writer tab only (anon504_lock.write504).
+ */
+export const EXIT_CAP50 = 128;
+const readExits = () => { try { const a = JSON.parse(localStorage.getItem(EXITS) || "[]"); return Array.isArray(a) ? a : []; } catch { return []; } };
 export function keepExit50(row) {
-    let all = [];
-    try { all = JSON.parse(localStorage.getItem(EXITS) || "[]"); } catch { all = []; }
-    all = all.filter(e => !(e?.domain === row.domain && e?.index === row.index));
+    let all = readExits().filter(e => !(e?.domain === row.domain && e?.index === row.index));
     all.push(row);
-    localStorage.setItem(EXITS, JSON.stringify(all.slice(-64)));
+    const own = all.filter(e => e?.domain === row.domain);
+    if (own.length > EXIT_CAP50) {
+        const drop = new Set(own.slice(0, own.length - EXIT_CAP50));
+        all = all.filter(e => !drop.has(e));
+    }
+    localStorage.setItem(EXITS, JSON.stringify(all));
+}
+/**
+ * Moves the entries of `from` (an older network-only list) that `mine(entry)` claims to `to` (a wallet's scope),
+ * in place: same position, nothing appended, other entries untouched. An entry the wallet already has is dropped.
+ */
+export function relabelExits50(from, to, mine) {
+    const all = readExits(), have = new Set(all.filter(e => e?.domain === to).map(e => e.index)), next = [];
+    let changed = false;
+    for (const e of all) {
+        let claim = false;
+        if (e?.domain === from && Number.isSafeInteger(e.index)) { try { claim = !!mine(e); } catch { claim = false; } }
+        if (!claim) { next.push(e); continue; }
+        changed = true;
+        if (have.has(e.index)) continue;
+        have.add(e.index);
+        next.push({ ...e, domain: to });
+    }
+    if (changed) localStorage.setItem(EXITS, JSON.stringify(next));
+    return changed;
 }

@@ -42,7 +42,9 @@ export async function sendCommittedValue(chain, keys, opts, once = false) {
     const expected = computeTxId({ ...body, pq_public_key: keys.mlDsaPk });
     if (once) await reserveSend44(keys, pin, to);
     if (!stillCurrent() || chain.paymentNetworkDomain !== pin) throw Error("Сеанс изменился. Отправка отменена.");
-    if (onDispatch) onDispatch(expected, head);
+    // v50.4: awaited, so that a caller can save the dispatch durably before the payment reaches the transport
+    // (a failure to save stops the payment here, before it is sent).
+    if (onDispatch) await onDispatch(expected, head);
     const resp = await chain.submitTxFull(body);
     if (resp?.ok !== true || expected !== resp.txid) {
         const err = Error(resp?.ok === false ? "Перевод отклонён. Проверьте историю." :

@@ -7,8 +7,10 @@ import { FEE_STANDARD } from "../../fees.js";
 import { Connection504 } from "../Connection504.js";
 import { setAnonView504 } from "../anon504.js";
 import {
-    one504, retry504, reconcile504, spendable504, scope504, guard504, migrateExits504, legacy504, archived50, selection504, expiresAt504,
+    one504, retry504, reconcile504, spendable504, scope504, guard504, migrateExits504, legacy504, archived504, selection504, expiresAt504,
+    scan504, pending504, outstanding504, OUTSTANDING504, conflict504, markConflict504, resubmitLegacy504, owner504, KEEP504,
 } from "../../anon504_run.js";
+import { load504 } from "../../store504.js";
 import { acquire504, write504, writer504, OTHER_TAB504 } from "../../anon504_lock.js";
 import { getAppState, useAppState } from "../state.js";
 import { setRoute } from "../router.js";
@@ -20,11 +22,10 @@ import { address27 } from "../../stealth27.js";
 import { Send } from "./Send.js";
 import {
     shieldWarnings50, exitWarnings50, randomDelay50, wait50, connection50, wasmAvailable50, MIN_OPS50, plural50,
-    freshExit50, reserveExit50, recoverExits50, exitNumber50, exits50, keepExit50,
+    freshExit50, reserveExit50, recoverExits50, exitNumber50, exits50, keepExit50, RECOVERY_GAP50,
 } from "../../privacy50.js";
 import {
-    MAX50, keys50, dispose50, scan50, prepareShield50, fee50, buildable50,
-    prepareMerge50, prepareUnshield50, submit50, settle50, pending50, forget50, mark50, selectNotes50,
+    MAX50, keys50, dispose50, prepareShield50, fee50, buildable50, prepareMerge50, prepareUnshield50, selectNotes50,
 } from "../../shielded50.js";
 
 const listOf = items => html`<ul>${items.map((t, i) => html`<li key=${i}>${t}</li>`)}</ul>`;
@@ -48,6 +49,8 @@ const field = (label, value, set, busy, mode = "text") => html`<label class="fie
         value=${value} onInput=${e => set(e.target.value.trim())} disabled=${busy} />
 </label>`;
 const kinds = { shield: "Пополнение", transfer: "Анонимный перевод", unshield: "Вывод", merge: "Объединение" };
+const reasons = { expired: "не отправлена (истекла)", conflict: "конфликт (подтверждено пользователем)" };
+const short = h => String(h).slice(0, 12) + "…";
 
 export function Shielded() {
     const { chain, session } = useAppState();
@@ -55,7 +58,7 @@ export function Shielded() {
     const [error, fail] = useState(""), [status, say] = useState(""), [busy, lock] = useState(false);
     const [shieldAmount, setShieldAmount] = useState("");
     const [outTo, setOutTo] = useState(""), [outAmount, setOutAmount] = useState("");
-    const [pending, setPending] = useState([]);
+    const [pending, setPending] = useState([]), [legacy, setLegacy] = useState([]), [archived, setArchived] = useState([]);
     const [exitMode, setExitMode] = useState("fresh"), [delayOn, setDelayOn] = useState(false);
     const [conn, setConn] = useState(null), [exits, setExits] = useState([]), [spendExit, setSpendExit] = useState(null);
     const alive = useRef(false), keys = useRef(null);
@@ -65,10 +68,11 @@ export function Shielded() {
     async function rescan(k = keys.current) {
         if (!k || !valid()) return;
         say("Читаем анонимный пул и ищем свои поступления…");
-        const v = await scan50(chain, k, (n, total) => valid() && say(`Читаем анонимный пул: ${n} из ${total}`));
+        const v = await scan504(chain, k, (n, total) => valid() && say(`Читаем анонимный пул: ${n} из ${total}`));
         if (!valid()) return;
         const scope = scope504(k);
         let r = { done: [], expired: [] };
+        await load504();
         if (writer504()) {
             const got = await write504(() => reconcile504(scope, v, { chain }), { wait: false }).catch(() => null);
             if (got && !got.skipped) r = got;
@@ -76,9 +80,17 @@ export function Shielded() {
         if (!valid()) return;
         setView(v);
         setAnonView504(v, r);
-        setPending(pending50(scope));
-        setExits(exits50(scope));
+        lists(k);
         say("");
+    }
+    // The kept operations, v50.3 records and read-only copies as the store holds them now.
+    function lists(k = keys.current) {
+        if (!k) return;
+        const scope = scope504(k);
+        setPending(pending504(scope));
+        setLegacy(legacy504(k.domain));
+        setArchived([...archived504(scope), ...archived504(k.domain)]);
+        setExits(exits50(scope));
     }
 
     useEffect(() => {
@@ -101,8 +113,8 @@ export function Shielded() {
             const lock = await acquire504();
             if (!valid()) return;
             if (!lock.held) fail(lock.reason);
-            // exit accounts of this wallet only (entries of other wallets stay with them)
-            migrateExits504(scope504(k), domain, i => address27(session.secrets, domain, i));
+            // exit accounts of this wallet only (entries of other wallets stay with them), by the writer only
+            else await write504(() => migrateExits504(scope504(k), domain, i => address27(session.secrets, domain, i))).catch(() => {});
             setOutTo("");
             ready({ session, chain, domain, own, scope: scope504(k) });
             await rescan(k);
@@ -122,8 +134,14 @@ export function Shielded() {
         const why = buildable50(view);
         if (why) { fail(why); return; }
         if (!writer504()) { fail(OTHER_TAB504); return; }
-        const g = kind !== "shield" && kind !== "merge" && guard504(scope504(keys.current));
+        const g = kind !== "shield" && kind !== "merge" && guard504(scope504(keys.current), view);
         if (g) { fail(g); return; }
+        // v50.4 (fourth review): a top-up while an earlier deposit is outstanding debits again: the user acknowledges it
+        // in a separate dialog first.
+        const ackOutstanding = kind === "shield" && outstanding504(scope504(keys.current)).length > 0;
+        if (ackOutstanding && !await confirmAction({ kind: "Предыдущее пополнение ещё не зачислено", fields: [],
+            note: OUTSTANDING504.replace(/ Ничего не отправлено:.*$/, ""), noteKind: "warn",
+            confirmLabel: "Понимаю, пополнить ещё раз", cancelLabel: "Отмена" })) return;
         const warn = [...warnings, ...CLASSICAL(conn)];
         const base = "Доказательство строится в браузере, ключи не покидают устройство." +
             (delayOn ? " Операция будет подготовлена и отправлена в случайный момент через 1–15 минут, не закрывайте вкладку." : "");
@@ -136,6 +154,7 @@ export function Shielded() {
         const k = keys.current, scope = scope504(k);
         try {
             const r = await write504(() => one504({ chain, keys: k, kind, build: prepare, check, delay: delayOn, stillCurrent: valid, extra,
+                view, ackOutstanding,
                 say: t => valid() && say(t[0].toUpperCase() + t.slice(1)),
                 pay: (deposit, amount, { onDispatch }) => sendCommittedValue(chain, session.secrets, {
                     confirmedDomain: net.domain, from: net.own, to: deposit, amount, fee: FEE_STANDARD, stillCurrent: valid, onDispatch,
@@ -154,7 +173,7 @@ export function Shielded() {
                 if (e?.view) { setView(e.view); setAnonView504(e.view); }
             }
         } finally {
-            if (alive.current) { lock(false); setPending(pending50(scope)); setExits(exits50(scope)); }
+            if (alive.current) { lock(false); lists(k); }
         }
     }
 
@@ -169,11 +188,57 @@ export function Shielded() {
             say("Узел проверяет операцию…");
             const r = await write504(() => retry504({ chain, keys: k, nf: p.op.nf[0], stillCurrent: valid }));
             if (!valid()) return;
-            if (r.view) { setView(r.view); setAnonView504(r.view); }
+            if (r.view) { setView(r.view); setAnonView504(r.view, r.reconciled); }
             say("");
             (r.state === "included" ? say : fail)(r.message);
         } catch (e) { if (valid()) { say(""); fail(e?.message ?? "Проверка не удалась."); } }
-        finally { if (alive.current) { lock(false); setPending(pending50(scope)); } }
+        finally { if (alive.current) { lock(false); lists(k); } }
+    }
+
+    // v50.4 (fourth review): a v50.3 shield of this wallet: its exact stored proof is submitted again (ownership is
+    // checked first; nothing is paid, the record is not taken over).
+    async function resubmitLegacy(p) {
+        if (busy || !valid() || !keys.current) return;
+        if (!writer504()) { fail(OTHER_TAB504); return; }
+        const k = keys.current;
+        lock(true); fail("");
+        try {
+            say("Проверяем, что пополнение принадлежит этому кошельку, и отправляем его повторно…");
+            const r = await write504(() => resubmitLegacy504({ chain, keys: k, hash: p.hash, stillCurrent: valid }));
+            if (!valid()) return;
+            if (r.view) { setView(r.view); setAnonView504(r.view, r.reconciled); }
+            say("");
+            (r.state === "included" ? say : fail)(r.message);
+        } catch (e) { if (valid()) { say(""); fail(e?.message ?? "Повторная отправка не удалась."); } }
+        finally { if (alive.current) { lock(false); lists(k); } }
+    }
+
+    // v50.4 (fourth review): the user marks a kept operation as a conflict after seeing the evidence from the last
+    // full snapshot; it is archived read-only and stops blocking.
+    async function markConflict(p) {
+        if (busy || !valid() || !keys.current || !view) return;
+        if (!writer504()) { fail(OTHER_TAB504); return; }
+        const ev = conflict504(p, view);
+        if (!ev) { fail("Последняя проверка блокчейна не подтверждает конфликт. Нажмите «Обновить» и повторите."); return; }
+        const ok = await confirmAction({ kind: "Отметить как конфликт", fields: [
+            { label: "Операция", value: `${kinds[p.kind] ?? "Операция"} · ${new Date(p.at).toLocaleString("ru-RU")}` },
+            { label: "Часть баланса (нуллификатор)", value: short(ev.nf), mono: true },
+            { label: "Потрачена в блоке", value: `${ev.height} (финализирован; проверено до блока ${ev.finalized})` },
+            { label: "Чем потрачена", value: ev.leaves.map(l => `запись № ${l.index}: ${short(l.cm)}`).join(", "), mono: true },
+            { label: "Срок операции", value: `истёк ${new Date(expiresAt504(p)).toLocaleString("ru-RU")}` },
+        ], note: "Часть баланса этой операции потратила другая операция, а срок самой операции истёк: включить её уже нельзя. " +
+            "Операция будет сохранена только для истории («конфликт (подтверждено пользователем)») и перестанет блокировать переводы. " +
+            "Ничего не отправляется.", noteKind: "warn", confirmLabel: "Отметить как конфликт", cancelLabel: "Отмена" });
+        if (!ok || !valid()) return;
+        const k = keys.current, scope = scope504(k);
+        lock(true); fail("");
+        try {
+            const r = await write504(() => markConflict504(scope, p.legacy ? { hash: p.hash } : { nf: p.op.nf[0] }, view));
+            if (!valid()) return;
+            setAnonView504(view, { done: [], expired: [], conflicts: r.record ? [r.record] : [] });
+            say(r.message);
+        } catch (e) { if (valid()) fail(e?.message ?? "Не удалось отметить конфликт."); }
+        finally { if (alive.current) { lock(false); lists(k); } }
     }
 
     if (spendExit) return html`<div class="screen">
@@ -191,16 +256,22 @@ export function Shielded() {
     const ops = Number(view?.state?.ops);
     const outReady = exitMode === "fresh" || (exitMode === "main" ? !!net.own : outTo.startsWith("lrbpq2_"));
     async function unshield() {
-        if (busy || !valid() || !view || !outMicro) return;
+        if (busy || !valid() || !view || !outMicro || !k) return;
         let target = exitMode === "main" ? net.own : outTo, index = null, number = null, skipped = 0;
+        // v50.4 (fourth review): every check that can refuse the withdrawal comes before an exit index is reserved.
+        const why = buildable50(view) || (!writer504() && OTHER_TAB504) || guard504(scope504(k), view) ||
+            (pending504(scope504(k)).length >= KEEP504 && `На этом устройстве уже ${KEEP504} неподтверждённых анонимных операций. ` +
+                "Новые операции будут доступны, когда они подтвердятся или истекут.") ||
+            (!selectNotes50(usable.notes, outMicro + (fee ?? 0)) && "Не хватает анонимных средств в одной-двух частях баланса. Сначала объедините их.");
+        if (why) { fail(why); return; }
         if (exitMode === "fresh") {
             // The local counter may be new (restore, another browser): the chain confirms the account was never used.
             say("Проверяем, что новый одноразовый счёт ещё не использовался…");
-            const fresh = await freshExit50({
+            const fresh = await write504(() => freshExit50({
                 reserve: after => reserveExit50(session.secrets, net.domain, after),
                 address: i => address27(session.secrets, net.domain, i),
                 lookup: a => chain.balance(a),
-            }).finally(() => valid() && say(""));
+            })).finally(() => valid() && say(""));
             if (!valid()) return;
             ({ index, n: number, address: target, skipped } = fresh);
         }
@@ -226,16 +297,22 @@ export function Shielded() {
     }
     async function findExits() {
         if (busy || !valid()) return;
+        if (!writer504()) { fail(OTHER_TAB504); return; }
         lock(true); say("Ищем одноразовые счета вывода…");
         try {
-            const found = await recoverExits50({
-                address: i => address27(session.secrets, net.domain, i),
-                lookup: a => chain.balance(a),
+            // the exit list is written by the writer only, in its queue
+            const found = await write504(async () => {
+                const list = await recoverExits50({
+                    address: i => address27(session.secrets, net.domain, i),
+                    lookup: a => chain.balance(a),
+                });
+                if (!valid()) return null;
+                for (const f of list)
+                    if (!exits50(net.scope).some(e => e.index === f.index))
+                        keepExit50({ domain: net.scope, index: f.index, number: f.n, address: f.address, amount: Number(f.balance), recovered: true, at: Date.now() });
+                return list;
             });
-            if (!valid()) return;
-            for (const f of found)
-                if (!exits50(net.scope).some(e => e.index === f.index))
-                    keepExit50({ domain: net.scope, index: f.index, number: f.n, address: f.address, amount: Number(f.balance), recovered: true, at: Date.now() });
+            if (!valid() || !found) return;
             setExits(exits50(net.scope));
             say(found.length ? `Найдено счетов: ${found.length}.` : "Одноразовых счетов вывода в сети не найдено.");
         } finally { if (valid()) lock(false); }
@@ -317,7 +394,7 @@ export function Shielded() {
                 <${Button} kind="secondary" disabled=${busy} onClick=${() => setSpendExit({ index: e.index, address: e.address, number: exitNumber50(e.index) })}>Перевести с этого счёта<//>
             </div>`)}
             <details><summary>Восстановить список после переустановки или в другом браузере</summary>
-                <p class="muted small">Кошелёк по очереди запросит у шлюза балансы ваших одноразовых счетов, пока не встретит пять неиспользованных подряд.
+                <p class="muted small">Кошелёк по очереди запросит у шлюза балансы ваших одноразовых счетов, пока не встретит ${RECOVERY_GAP50} неиспользованных подряд.
                    Шлюз и Cloudflare увидят, что эти счета запрашивал один и тот же посетитель. Если это важно, сделайте это через Tor Browser.</p>
                 <${Button} kind="secondary" disabled=${busy || !net} onClick=${() => findExits().catch(e => fail(e?.message ?? "Поиск не выполнен."))}>Найти выводы в сети<//>
             </details>
@@ -328,21 +405,35 @@ export function Shielded() {
                 <p>${kinds[p.kind] ?? "Операция"} · ${new Date(p.at).toLocaleString("ru-RU")}
                    ${p.deposit ? " · депозит " + formatLgn(String(p.op.pub_in)) : ""}</p>
                 ${p.deposit && html`<code class="rid-full">${p.deposit}</code>`}
-                <p class="muted small">${p.kind === "shield" && p.dep?.state !== "dispatched" ? "Пополнение не оплачено: истечёт само, если не будет включено."
+                <p class="muted small">${p.kind === "shield" ? ({
+                        dispatched: "Платёж депозита отправлен; пополнение ждёт его зачисления. Второй раз платить не нужно.",
+                        paid: `Платёж депозита подтверждён (блок ${p.dep?.height}); пополнение ждёт включения. Второй раз платить не нужно.`,
+                        refused: "Платёж депозита не прошёл, средства не списаны: пополнение истечёт само.",
+                    })[p.dep?.state] ?? "Пополнение не оплачено: истечёт само, если не будет включено."
                     : p.sent ? `Отправлена, результат проверяется по блокчейну; если не будет включена — истечёт после ${new Date(expiresAt504(p)).toLocaleTimeString("ru-RU")}.`
                     : "Не отправлена."}</p>
                 <${Button} kind="secondary" disabled=${busy} onClick=${() => retry(p)}>${p.sent ? "Отправить повторно и проверить" : "Отправить"}<//>
+                ${view && conflict504(p, view) && html`<${Button} kind="secondary" disabled=${busy} data-testid="mark-conflict"
+                    onClick=${() => markConflict(p)}>Отметить как конфликт<//>`}
             </div>`)}
         <//>`}
-        ${net && legacy504(net.domain).length > 0 && html`<${Card} title="Сохранены прежней версией кошелька">
-            <p>Эти операции сохранены кошельком v50.3 в этом браузере; неизвестно, какому кошельку они принадлежат и были ли отправлены.
-               Пока они могут быть включены в блок, анонимные переводы здесь заблокированы. Они проверяются по блокчейну при каждом обновлении.</p>
-            ${legacy504(net.domain).map(p => html`<p key=${p.op.nf[0]} data-testid="legacy-op">${kinds[p.kind] ?? "Операция"} ·
-                ${new Date(p.at).toLocaleString("ru-RU")} · проверка не раньше ${new Date(expiresAt504(p)).toLocaleString("ru-RU")}</p>`)}
+        ${legacy.length > 0 && html`<${Card} title="Сохранены прежней версией кошелька">
+            <p>Эти операции сохранены кошельком v50.3 в этом браузере. Новая версия их не изменяет и не присваивает. Перевод, который
+               тратит части вашего анонимного баланса, блокирует анонимные переводы, пока может быть включён в блок.</p>
+            ${legacy.map(p => html`<div key=${p.hash} data-testid="legacy-op">
+                <p>${kinds[p.kind] ?? "Операция"} · ${new Date(p.at).toLocaleString("ru-RU")}${p.kind === "shield"
+                    ? (p.deposit ? " · депозит " + formatLgn(String(p.op.pub_in)) : "")
+                    : ` · ${({ mine: "тратит части вашего баланса", other: "другого кошелька", unknown: "владелец ещё не проверен" })[owner504(p, view)]}` +
+                      ` · проверка не раньше ${new Date(expiresAt504(p)).toLocaleString("ru-RU")}`}</p>
+                ${p.kind === "shield" && html`<${Button} kind="secondary" disabled=${busy} data-testid="legacy-resubmit"
+                    onClick=${() => resubmitLegacy(p)}>Повторить отправку скрытия<//>`}
+                ${view && conflict504(p, view) && html`<${Button} kind="secondary" disabled=${busy} data-testid="mark-conflict"
+                    onClick=${() => markConflict(p)}>Отметить как конфликт<//>`}
+            </div>`)}
         <//>`}
-        ${net && archived50(net.scope).length > 0 && html`<details><summary>Истекшие операции (не были включены и больше не будут отправлены)</summary>
-            ${archived50(net.scope).map(a => html`<p key=${a.nf[0]} class="muted small">${kinds[a.kind] ?? "Операция"} ·
-                ${new Date(a.at).toLocaleString("ru-RU")} · не отправлена (истекла)</p>`)}
+        ${archived.length > 0 && html`<details><summary>Завершённые без включения (только для истории, больше не отправляются)</summary>
+            ${archived.map(a => html`<p key=${a.nf[0] + a.archivedAt} class="muted small" data-testid="archived-op">${kinds[a.kind] ?? "Операция"} ·
+                ${new Date(a.at).toLocaleString("ru-RU")} · ${reasons[a.reason] ?? a.reason}${a.evidence ? ` (блок ${a.evidence.height})` : ""}</p>`)}
         </details>`}
     </div>`;
 }

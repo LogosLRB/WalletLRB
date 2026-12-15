@@ -215,10 +215,12 @@ export async function scan50(chain, k, onProgress) {
     // Only the commitments are covered by the root: an operation counts only as a complete consistent pair (two
     // adjacent leaves, positions 0 and 1, the same two nullifiers and the same height). Nullifiers of anything else
     // are "suspect": status50 never draws a conclusion from them.
-    const groups = new Map();
+    const groups = new Map(), byNf = new Map();
     for (const l of leaves) {
         const key = l.nf[0] + l.nf[1];
         groups.set(key, [...(groups.get(key) ?? []), l]);
+        // v50.4 (fourth review): the leaves that carry each nullifier, the evidence shown before a conflict is marked
+        for (const n of new Set(l.nf)) byNf.set(n, [...(byNf.get(n) ?? []), { index: l.index, j: l.j, cm: l.cm, height: l.height }]);
     }
     const ops = new Map(), suspect = new Set();
     for (const g of groups.values()) {
@@ -237,7 +239,7 @@ export async function scan50(chain, k, onProgress) {
         notes.push({ index: l.index, value: n.value, rcm: n.rcm, memo: n.memo, rho: c.rho, nf: c.nf, cm: l.cm, height: l.height, spent: spent.has(c.nf) });
     }
     const balance = notes.filter(n => !n.spent).reduce((a, n) => a + n.value, 0);
-    return { root, count: st.count, leaves: cms, notes, balance, state: st, fee: fee50(st), ops, nullifiers: spent, suspect };
+    return { root, count: st.count, leaves: cms, notes, balance, state: st, fee: fee50(st), ops, nullifiers: spent, suspect, byNf };
 }
 
 // ── operations ──
@@ -322,8 +324,9 @@ export async function submit50(chain, built) {
 /**
  * v50.4: where a kept operation stands in a scanned view.
  * "included": the tree holds this operation's own two commitments under its two nullifiers (the proof binds them to
- * its public fields, so no other operation can carry them); "conflict": one of its nullifiers was spent by a
- * different operation (it can never be included); "absent": not in the chain yet.
+ * its public fields, so no other operation can carry them); "unknown": a nullifier is published, but not as this
+ * operation's own consistent pair (only the user, shown the evidence, may release it: anon504_run.conflict504);
+ * "absent": neither nullifier is published.
  */
 export function status50(view, op) {
     const o = view?.ops?.get(op.nf[0]);
@@ -347,54 +350,17 @@ export async function settle50(chain, built, { stillCurrent = () => true, timeou
             last = Date.now();
             // v50.4: the wallet may have been locked while the nullifier was being read.
             need(stillCurrent(), "Сеанс изменился.");
-            onResubmit();   // every submission restarts the expiry clock of the kept record
-            await submit50(chain, built).catch(() => {});
+            // every submission restarts the expiry clock of the kept record, saved before the operation can reach the
+            // node: when it cannot be saved, the operation is not submitted again
+            let saved = true;
+            try { await onResubmit(); } catch { saved = false; }
+            if (saved && stillCurrent()) await submit50(chain, built).catch(() => {});
         }
         await new Promise(r => setTimeout(r, everyMs));
     }
     fail("Операция ещё не включена в блок. Проверьте позже: она останется в списке ожидания.");
 }
 
-// ── pending operations (public data only) ──
-const KEY = "logos-shielded50-pending";
-export function pending50(domain) {
-    try { return (JSON.parse(localStorage.getItem(KEY) || "[]")).filter(p => p?.domain === domain && p?.op?.nf); } catch { return []; }
-}
-export const KEEP50 = 6;
-export function remember50(domain, built, extra = {}) {
-    const list = pending50(domain).filter(p => p.op.nf[0] !== built.op.nf[0]);
-    // v50.4: kept operations are never evicted (they guard against paying twice): no new one when the device is full.
-    need(list.length < KEEP50, `На этом устройстве уже ${KEEP50} неподтверждённых анонимных операций. ` +
-        "Новые операции будут доступны, когда они подтвердятся или истекут.");
-    list.push({ domain, op: built.op, deposit: built.deposit ?? null, kind: built.kind, at: Date.now(), v: 504, ...extra });
-    // v50.4: records of other wallets and networks (other scopes) are kept as they are.
-    let others = [];
-    try { others = JSON.parse(localStorage.getItem(KEY) || "[]").filter(p => p?.domain !== domain); } catch { others = []; }
-    // An operation is ~200 KB. Throws when the device cannot keep it: no value may move then.
-    localStorage.setItem(KEY, JSON.stringify([...others, ...list]));
-    need(pending50(domain).some(p => p.op.nf[0] === built.op.nf[0]), "Не удалось сохранить операцию на устройстве.");
-}
-/** v50.4: records what happened to a kept operation (sent: submitted to the node; depositTx: deposit payment dispatched). */
-export function mark50(domain, nf, patch) {
-    let all = [];
-    try { all = JSON.parse(localStorage.getItem(KEY) || "[]"); } catch { all = []; }
-    localStorage.setItem(KEY, JSON.stringify(all.map(p => p?.domain === domain && p?.op?.nf?.[0] === nf ? { ...p, ...patch } : p)));
-}
-/** v50.4: read-only copies of kept operations that expired (never included, never to be sent again). */
-const ARCHIVE = "logos-shielded504-archive";
-export function archived50(domain) {
-    try { return JSON.parse(localStorage.getItem(ARCHIVE) || "[]").filter(a => a?.domain === domain); } catch { return []; }
-}
-export function archive50(domain, p, reason) {
-    let all = [];
-    try { all = JSON.parse(localStorage.getItem(ARCHIVE) || "[]"); } catch { all = []; }
-    all.push({ domain, kind: p.kind, at: p.at, lastSubmitAt: p.lastSubmitAt ?? null, archivedAt: Date.now(), reason,
-        nf: p.op.nf, cm: p.op.cm, pub_in: p.op.pub_in, pub_out: p.op.pub_out, recipient: p.op.recipient ?? null,
-        deposit: p.deposit ?? null, dep: p.dep ?? null, legacy: !!p.legacy });
-    localStorage.setItem(ARCHIVE, JSON.stringify(all.slice(-24)));
-}
-export function forget50(domain, nf) {
-    let all = [];
-    try { all = JSON.parse(localStorage.getItem(KEY) || "[]"); } catch { all = []; }
-    localStorage.setItem(KEY, JSON.stringify(all.filter(p => !(p?.domain === domain && p?.op?.nf?.[0] === nf))));
-}
+// ── kept operations ──
+// v50.4 (fourth review): v50.4 keeps its operations in its own store (store504.js); the v50.3 key
+// "logos-shielded50-pending" is only read there, as the source of v50.3 records, and never written.

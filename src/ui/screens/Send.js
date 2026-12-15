@@ -34,6 +34,7 @@ import {
     anonymousCheck504, refreshAfterJob504,
 } from "../../send504.js";
 import { buildable50, MAX50 } from "../../shielded50.js";
+import { OUTSTANDING504, terminal504 } from "../../anon504_run.js";
 import { plural50 } from "../../privacy50.js";
 import { Connection504 } from "../Connection504.js";
 
@@ -181,6 +182,7 @@ export function Send({ single = null, initialRecipient = "" } = {}) {
     const [anonChoice, setAnonChoice] = useState(false);
     const [memo, setMemo] = useState("");
     const [delayOn, setDelayOn] = useState(false);
+    const [ackOutstanding, setAckOutstanding] = useState(false);
     const target = mainForm ? recipient504(recipient, app.chain?.paymentNetworkDomain) : null;
     const anonReady = shielded504 && (anon.status === "ready" || anon.status === "refreshing") && !!anon.view && anon.writer && !anon.guard;
     const anonymous = shielded504 && (target?.kind === "anonymous" || (target?.kind === "ordinary" && anonChoice));
@@ -217,6 +219,11 @@ export function Send({ single = null, initialRecipient = "" } = {}) {
         clearJob504();
         if (!app.chain || !app.session || !app.head || !fromRid) { setErr("Дождитесь получения параметров сети."); return; }
         if (anon.guard) { setErr(anon.guard); return; }
+        // v50.4 (fourth review): a job whose outcome is unknown is never replaced; a new top-up while an earlier deposit is
+        // outstanding needs the explicit acknowledgement below the form.
+        if (!terminal504(job)) { setErr("Результат предыдущего анонимного перевода ещё неизвестен. Чтобы не заплатить дважды, " +
+            "новый перевод недоступен, пока он не прояснится: нажмите «Обновить счёт» позже."); return; }
+        if (plan?.topUp && anon.outstanding > 0 && !ackOutstanding) { setErr(OUTSTANDING504); return; }
         if (anon.view && !anon.writer) { setErr(anon.writerReason || "Анонимные операции открыты в другой вкладке."); return; }
         const blocked = anonymousCheck504({ target, fromRid, amount: amount504, memoBytes: memoBytes504(memo), plan,
             contactSelected: !!contact, contactError: contact && ![target?.address, target?.raw, recipient.trim()].includes(contact.address)
@@ -265,13 +272,14 @@ export function Send({ single = null, initialRecipient = "" } = {}) {
         try {
             await runAnon504({
                 plan, to: target.address, memo: target.kind === "anonymous" ? memo : "", delay: delayOn,
+                ackOutstanding: !!(plan.topUp && anon.outstanding > 0 && ackOutstanding),
                 pay: (deposit, value, { onDispatch }) => sendCommittedValue(chain, session.secrets, {
                     confirmedDomain: chain.paymentNetworkDomain, from: fromRid, to: deposit, amount: value, fee: networkFee,
                     stillCurrent: () => getAppState().session === session && getAppState().chain === chain && !session.locked,
                     onDispatch,
                 }),
             });
-            if (mounted.current) { setAmountLgn(""); setMemo(""); setRecipient(""); setAnonChoice(false); }
+            if (mounted.current) { setAmountLgn(""); setMemo(""); setRecipient(""); setAnonChoice(false); setAckOutstanding(false); }
         } catch (e) {
             if (mounted.current) setErr(e?.message ?? String(e));
         } finally {
@@ -302,7 +310,7 @@ export function Send({ single = null, initialRecipient = "" } = {}) {
     }
 
     function clearForm() {
-        setMemo(""); setAnonChoice(false); setDelayOn(false);
+        setMemo(""); setAnonChoice(false); setDelayOn(false); setAckOutstanding(false);
         setRecipient(initialRecipient);
         setContactAddress("");
         setAmountLgn("");
@@ -709,6 +717,9 @@ export function Send({ single = null, initialRecipient = "" } = {}) {
                     ${privacy.line && html`<p data-testid="anon-privacy">${privacy.line}</p>`}
                     ${privacyDetails.length > 0 && html`<details data-testid="anon-privacy-details">
                         <summary>Что может связать перевод с вами: подробнее</summary>${listOf504(privacyDetails)}</details>`}`}
+                ${plan?.ok && plan.topUp > 0 && anon.outstanding > 0 && html`<label class="toggle-row"><input type="checkbox"
+                    data-testid="anon-ack-outstanding" checked=${ackOutstanding} disabled=${busy} onChange=${e => setAckOutstanding(e.target.checked)} />
+                    <span>Предыдущее пополнение оплачено, но ещё не зачислено. Понимаю: новое пополнение спишет средства ещё раз.</span></label>`}
                 <label class="toggle-row"><input type="checkbox" data-testid="anon-delay" checked=${delayOn} disabled=${busy}
                     onChange=${e => setDelayOn(e.target.checked)} />
                     <span>Отправить в случайный момент через 1–15 минут: так перевод труднее связать с вами по времени.

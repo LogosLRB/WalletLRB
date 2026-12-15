@@ -39,6 +39,8 @@ export function roundUp504(micro) {
     return Number.isSafeInteger(r) ? r : null;
 }
 
+/** The placeholder of finalInputs for the part that the preparatory step of a plan creates. */
+export const OUT504 = "@out";
 const free504 = notes => (notes ?? []).filter(n => !n.spent && n.value > 0).sort((a, b) => b.value - a.value);
 
 /** Most that one anonymous operation can send from the current anonymous balance (two parts at most). */
@@ -71,8 +73,14 @@ export function plan504({ final, amount, notes, openBalance, ordinaryFee, shield
     const inputs = { final, amount, openBalance, ordinaryFee, round };
     // spends: the existing parts the payment is expected to use (their identities); a different choice at execution
     // time (another part arrived or was spent) changes what the payment reveals and needs a new confirmation.
-    const done = (steps, fromOpen, topUp, spends = []) => {
+    // finalInputs (fourth review): the parts the final step is expected to spend once the preparatory step (merge or
+    // top-up) is done: existing parts by nullifier, the part that step creates as OUT504 (bound by its commitment at
+    // execution, run504), with its value and height (null: new). Warnings and the binding of the final step use them.
+    const done = (steps, fromOpen, topUp, spends = [], created = null) => {
         const ops = steps.length;
+        const projected = created === null ? f : [...f.filter(n => !spends.includes(n)), { nf: OUT504, value: created, height: null }];
+        const finalInputs = (created === null ? spends : selectNotes50(projected, need) ?? [])
+            .map(n => ({ nf: n.nf, value: n.value, height: n.height ?? null }));
         const ordinary = topUp ? ordinaryFee : 0;
         const anonymousAfter = anonymous + topUp - amount - ops * shieldedFee;
         // How much each balance goes down. With a top-up the existing anonymous parts may pay a share too
@@ -80,6 +88,7 @@ export function plan504({ final, amount, notes, openBalance, ordinaryFee, shield
         // fromOpen + fromAnonymous = amount + fee.total + what stays added to the anonymous balance.
         return { ok: true, final, steps, ops, shieldedFee, amount, fromOpen, topUp, anonymousBefore: anonymous, anonymousAfter,
             fromAnonymous: Math.max(0, anonymous - anonymousAfter), inputs, spends: spends.map(n => n.nf).sort(),
+            finalInputs, finalSpends: finalInputs.map(n => n.nf).sort(),
             fee: { ordinary, shielded: ops * shieldedFee, total: ordinary + ops * shieldedFee } };
     };
     // 1. One operation from the anonymous balance.
@@ -89,7 +98,7 @@ export function plan504({ final, amount, notes, openBalance, ordinaryFee, shield
     if (f.length >= 3 && anonymous >= need + shieldedFee) {
         const merged = f[0].value + f[1].value - shieldedFee;
         if (merged >= need || merged + f[2].value >= need)
-            return done([{ kind: "merge" }, { kind: final }], 0, 0, merged >= need ? [f[0], f[1]] : [f[0], f[1], f[2]]);
+            return done([{ kind: "merge" }, { kind: final }], 0, 0, [f[0], f[1]], merged);
     }
     // 3. Top-up from the open balance, paired with the largest anonymous part (if any).
     if (!Number.isSafeInteger(ordinaryFee) || ordinaryFee < 0) return { ok: false, reason: "fee", message: "Комиссия перевода неизвестна." };
@@ -103,7 +112,7 @@ export function plan504({ final, amount, notes, openBalance, ordinaryFee, shield
     if (topUp + ordinaryFee > open)
         return { ok: false, reason: "open", need: exact + ordinaryFee, message: "Не хватает средств. Анонимного баланса (" +
             lgn(anonymous) + ") мало, а для пополнения нужно " + lgn(exact + ordinaryFee) + " на открытом балансе." };
-    return done([{ kind: "shield", value: topUp }, { kind: final }], topUp + ordinaryFee, topUp, f[0] ? [f[0]] : []);
+    return done([{ kind: "shield", value: topUp }, { kind: final }], topUp + ordinaryFee, topUp, [], topUp - shieldedFee);
 }
 
 /**
@@ -114,7 +123,8 @@ export function same504(a, b) {
     return !!(a?.ok && b?.ok && a.final === b.final && a.amount === b.amount && a.topUp === b.topUp && a.fromOpen === b.fromOpen &&
         a.fee.total === b.fee.total && a.steps.length === b.steps.length &&
         a.steps.every((s, i) => s.kind === b.steps[i].kind && (s.value ?? null) === (b.steps[i].value ?? null)) &&
-        JSON.stringify(a.spends ?? []) === JSON.stringify(b.spends ?? []));
+        JSON.stringify(a.spends ?? []) === JSON.stringify(b.spends ?? []) &&
+        JSON.stringify(a.finalSpends ?? []) === JSON.stringify(b.finalSpends ?? []));
 }
 
 /** Plain description of a plan change, for the message that asks for a new confirmation. */
@@ -210,8 +220,11 @@ export function privacy504(plan, { state, height, notes, recipient, mainAddress,
     if (plan.final === "unshield") {
         // The recipient is someone else's ordinary address: the line above already says it is public, so the
         // generic "recipient is visible" item of exitWarnings50 is left out (fresh: true); the main-address check stays.
-        const spends = topUp ? [] : selectNotes50(free504(notes), plan.amount + plan.shieldedFee) ?? [];
-        for (const w of exitWarnings50({ state, height: topUp ? null : height, spends, amount: plan.amount,
+        // fourth review: the parts the withdrawal itself will spend, the part a top-up or merge creates included
+        // (its age is zero: it is created right before the withdrawal).
+        const spends = (plan.finalInputs ?? selectNotes50(free504(notes), plan.amount + plan.shieldedFee) ?? [])
+            .map(n => ({ value: n.value, height: n.height ?? height }));
+        for (const w of exitWarnings50({ state, height, spends, amount: plan.amount,
             recipient, mainAddress, fresh: true, fee: plan.shieldedFee })) if (!details.includes(w)) details.push(w);
     } else if (!topUp) {
         const ops = Number(state?.ops);

@@ -63,3 +63,13 @@ it("blocks an ambiguous retry and checks the ordinary path's txid", async () => 
     expect(chain.submitTxFull).toHaveBeenCalledTimes(1);
     await expect(sendCommittedValue(chain, sender, { from, to:address(5), amount:120, confirmedDomain:domain })).rejects.toMatchObject({wrongId:true});
 });
+it("waits until the dispatch is saved before sending; a failed save sends nothing (v50.4, fourth review)", async () => {
+    const chain = rpc(), order = [];
+    chain.submitTxFull.mockImplementation(async body => { order.push("submit"); return { ok:true, txid:computeTxId({ ...body, pq_public_key:sender.mlDsaPk }) }; });
+    await sendCommittedValue(chain, sender, { from, to:address(6), amount:120, confirmedDomain:domain,
+        onDispatch: async () => { await new Promise(r => setTimeout(r, 20)); order.push("saved"); } });
+    expect(order).toEqual(["saved", "submit"]);
+    await expect(sendCommittedValue(chain, sender, { from, to:address(7), amount:120, confirmedDomain:domain,
+        onDispatch: async () => { throw new Error("quota"); } })).rejects.toThrow("quota");
+    expect(chain.submitTxFull).toHaveBeenCalledTimes(1);
+});

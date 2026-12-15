@@ -6,6 +6,7 @@ import {
     plural50, freshExit50, recoverExits50, reserveExit50, exitNumber50, EXIT_BASE50,
 } from "../src/privacy50.js";
 import { FEE50 } from "../src/shielded50.js";
+import { RECOVERY_GAP50 } from "../src/privacy50.js";
 
 const big = { ops: MIN_OPS50 + 10 };
 
@@ -163,13 +164,15 @@ describe("privacy50 exit accounts", () => {
         expect(exitNumber50(EXIT_BASE50 + 7)).toBe(7);
         expect(exitNumber50(5)).toBe(5);
     });
-    it("recovers used exit accounts until five unused in a row", async () => {
+    it("recovers used exit accounts until RECOVERY_GAP50 (20, review 4 #9) unused in a row", async () => {
         const used = new Set([1, 2, 4, 9].map(n => addr(EXIT_BASE50 + n)));
         const asked = [];
         const lookup = async a => { asked.push(a); return used.has(a) ? { balance: "10", nonce: "0" } : { balance: "0", nonce: "0" }; };
         const found = await recoverExits50({ address: addr, lookup });
         expect(found.map(f => f.n)).toEqual([1, 2, 4, 9]);
-        expect(asked.length).toBe(14);
+        expect(RECOVERY_GAP50).toBe(20);
+        expect(asked.length).toBe(9 + RECOVERY_GAP50);
+        expect((await recoverExits50({ address: addr, lookup, gap: 5 })).map(f => f.n)).toEqual([1, 2, 4, 9]);
     });
     it("reserves exit numbers from a local counter per wallet and network", async () => {
         await import("fake-indexeddb/auto");
