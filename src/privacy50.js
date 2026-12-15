@@ -1,6 +1,8 @@
 // LRB50 candidate (Testnet D): wallet-side protection against linking pool entries and exits.
 // Nothing here changes what the network accepts. It chooses safer defaults and explains,
 // before confirmation, which public facts could connect an exit to an entry.
+import { sha256 } from "@noble/hashes/sha2";
+import { bytesToHex, concatBytes, utf8ToBytes } from "@noble/hashes/utils";
 import { FEE50 } from "./shielded50.js";
 
 /** Below this many pool operations an exit is easy to match with an entry. */
@@ -9,6 +11,15 @@ export const MIN_OPS50 = 50;
 export const MIN_AGE50 = 450;
 /** Optional random submission delay, milliseconds. */
 export const DELAY50 = Object.freeze({ min: 60_000, max: 15 * 60_000 });
+
+/** Russian plural: plural50(5, ["операция", "операции", "операций"]) -> "операций". */
+export function plural50(n, [one, few, many]) {
+    const a = Math.abs(n) % 100, b = a % 10;
+    if (a > 10 && a < 20) return many;
+    if (b === 1) return one;
+    return b >= 2 && b <= 4 ? few : many;
+}
+const OPS = ["операция", "операции", "операций"], BLOCKS = ["блок", "блока", "блоков"];
 
 const lgn = micro => {
     const s = (micro / 1e6).toFixed(6).replace(/0+$/, "").replace(/\.$/, "");
@@ -36,7 +47,7 @@ function poolWarnings(state) {
     const ops = Number(state?.ops);
     if (!Number.isSafeInteger(ops)) return ["Размер пула неизвестен: нельзя оценить, насколько выход скрыт среди входов."];
     return ops < MIN_OPS50
-        ? [`В пуле всего ${ops} операций. При таком малом числе участников наблюдатель может сопоставить вход и выход по суммам и времени.`]
+        ? [`В пуле всего ${ops} ${plural50(ops, OPS)}. При таком малом числе участников наблюдатель может сопоставить вход и выход по суммам и времени.`]
         : [];
 }
 
@@ -71,11 +82,84 @@ export function exitWarnings50({ state, height, spends, amount, recipient, mainA
     if (Number.isSafeInteger(height)) {
         const youngest = Math.max(...(spends ?? []).map(n => n.height).filter(Number.isSafeInteger));
         const age = height - youngest;
-        if (Number.isFinite(youngest) && age < MIN_AGE50)
-            w.push(`Нота пришла ${age} блоков назад (около ${Math.max(1, Math.round(age * 8 / 60))} мин). Вывод сразу после входа легко сопоставить по времени: подождите хотя бы час.`);
+        if (Number.isFinite(youngest) && age < MIN_AGE50) {
+            const when = age <= 0 ? "только что" : `${age} ${plural50(age, BLOCKS)} назад (около ${Math.max(1, Math.round(age * 8 / 60))} мин)`;
+            w.push(`Нота пришла ${when}. Вывод сразу после входа легко сопоставить по времени: подождите хотя бы час.`);
+        }
     }
     return w;
 }
+
+/** Exit accounts have their own index range, apart from stealth addresses handed to other people. */
+export const EXIT_BASE50 = 0x40000000;
+const EXIT_MAX50 = 0x7fffffff - EXIT_BASE50;
+const used50 = s => BigInt(s?.balance ?? -1) !== 0n || BigInt(s?.nonce ?? -1) !== 0n;
+
+/**
+ * Local monotonic counter of exit accounts, per wallet and network (IndexedDB serializes tabs).
+ * Losing it (restore, another browser) is safe: freshExit50 checks every candidate on chain.
+ */
+export function reserveExit50(root, domain, after = 0) {
+    if (!Number.isSafeInteger(after) || after < 0 || after >= EXIT_MAX50) return Promise.reject(new Error("Номер счёта вне диапазона."));
+    if (typeof domain !== "string" || !/^[a-f0-9]{64}$/.test(domain)) return Promise.reject(new Error("Сеть не определена."));
+    const id = bytesToHex(sha256(concatBytes(utf8ToBytes("LOGOS/TESTNET/D/EXIT/50/v1/counter\0" + domain), root.ed25519Pub, root.mlDsaPk)));
+    return new Promise((ok, fail) => {
+        const req = indexedDB.open("logos-shielded50-exit", 1);
+        req.onupgradeneeded = () => req.result.createObjectStore("counters");
+        req.onerror = () => fail(req.error);
+        req.onblocked = () => fail(new Error("Хранилище занято."));
+        req.onsuccess = () => {
+            const db = req.result;
+            try {
+                const tx = db.transaction("counters", "readwrite", { durability: "strict" });
+                const store = tx.objectStore("counters"), old = store.get(id);
+                let n;
+                tx.oncomplete = () => { db.close(); ok(n); };
+                tx.onabort = () => { db.close(); fail(new Error("Номер не сохранён. Вывод не отправлен.")); };
+                old.onsuccess = () => {
+                    const last = old.result ?? 0;
+                    if (!Number.isSafeInteger(last) || last < 0 || last >= EXIT_MAX50) { tx.abort(); return; }
+                    n = Math.max(last, after) + 1;
+                    store.put(n, id);
+                };
+            } catch (e) { db.close(); fail(e); }
+        };
+    });
+}
+
+/**
+ * The next exit account that the chain has never seen: no balance and no transfer sent from it.
+ * reserve(after) -> n, address(index) -> lrbpq2 address, lookup(address) -> { balance, nonce }.
+ * Used accounts (after a restore the local counter starts again) are skipped, never reused.
+ */
+export async function freshExit50({ reserve, address, lookup, limit = 64 }) {
+    let after = 0;
+    for (let k = 0; k < limit; k++) {
+        const n = await reserve(after);
+        if (!Number.isSafeInteger(n) || n < 1 || n > EXIT_MAX50 || n <= after) throw new Error("Номер одноразового счёта вне диапазона.");
+        const index = EXIT_BASE50 + n, a = address(index);
+        if (!used50(await lookup(a))) return { n, index, address: a, skipped: k };
+        after = n;
+    }
+    throw new Error(`Подряд ${limit} одноразовых счетов уже использованы. Вывод не отправлен.`);
+}
+
+/**
+ * Finds the wallet's exit accounts again (after a restore or in another browser): walks the exit range until
+ * `gap` unused accounts in a row. Each step asks the gateway for one balance.
+ */
+export async function recoverExits50({ address, lookup, gap = 5, limit = 512 }) {
+    const found = [];
+    for (let n = 1, idle = 0; n <= limit && idle < gap; n++) {
+        const index = EXIT_BASE50 + n, a = address(index), s = await lookup(a);
+        if (used50(s)) { found.push({ n, index, address: a, balance: String(s.balance), nonce: String(s.nonce) }); idle = 0; }
+        else idle++;
+    }
+    return found;
+}
+
+/** Display number of an exit account (1, 2, …). */
+export const exitNumber50 = index => (Number.isSafeInteger(index) && index > EXIT_BASE50 ? index - EXIT_BASE50 : index);
 
 /** Uniform random delay in [DELAY50.min, DELAY50.max] from the browser CSPRNG. */
 export function randomDelay50() {

@@ -9,10 +9,11 @@ import { confirmAction } from "../verify.js";
 import { liveHead37 } from "../../local_stealth37.js";
 import { protectedAccount } from "../../payment_policy.js";
 import { sendCommittedValue } from "../../stealth_send.js";
-import { reserve27, address27 } from "../../stealth27.js";
+import { address27 } from "../../stealth27.js";
 import { Send } from "./Send.js";
 import {
     shieldWarnings50, exitWarnings50, randomDelay50, wait50, connection50, wasmAvailable50, MIN_OPS50,
+    freshExit50, reserveExit50, recoverExits50, exitNumber50,
 } from "../../privacy50.js";
 import {
     FEE50, MAX50, keys50, dispose50, scan50, parseAddress50, prepareShield50, prepareTransfer50,
@@ -28,6 +29,7 @@ export function exits50(domain) {
 function keepExit50(row) {
     let all = [];
     try { all = JSON.parse(localStorage.getItem(EXITS) || "[]"); } catch { all = []; }
+    all = all.filter(e => !(e?.domain === row.domain && e?.index === row.index));
     all.push(row);
     localStorage.setItem(EXITS, JSON.stringify(all.slice(-64)));
 }
@@ -171,25 +173,49 @@ export function Shielded() {
     const outReady = exitMode === "fresh" || (exitMode === "main" ? !!net.own : outTo.startsWith("lrbpq2_"));
     async function unshield() {
         if (busy || !valid() || !view || !outMicro) return;
-        let target = exitMode === "main" ? net.own : outTo, index = null;
+        let target = exitMode === "main" ? net.own : outTo, index = null, number = null, skipped = 0;
         if (exitMode === "fresh") {
-            index = await reserve27(session.secrets, net.domain);
-            target = address27(session.secrets, net.domain, index);
+            // The local counter may be new (restore, another browser): the chain confirms the account was never used.
+            say("Проверяем, что новый одноразовый счёт ещё не использовался…");
+            const fresh = await freshExit50({
+                reserve: after => reserveExit50(session.secrets, net.domain, after),
+                address: i => address27(session.secrets, net.domain, i),
+                lookup: a => chain.balance(a),
+            }).finally(() => valid() && say(""));
+            if (!valid()) return;
+            ({ index, n: number, address: target, skipped } = fresh);
         }
         const tip = await chain.head().then(h => h.finalized).catch(() => null);
         const spends = selectNotes50(view.notes, outMicro + FEE50) ?? [];
         const warnings = exitWarnings50({ state: view.state, height: tip, spends, amount: outMicro,
             recipient: target, mainAddress: net.own, fresh: exitMode === "fresh" });
         await run("Вывод из пула", [
-            { label: "Получатель", value: index !== null ? `Новый одноразовый счёт № ${index}` : target },
-            ...(index !== null ? [{ label: "Адрес", value: target, mono: true }] : []),
+            { label: "Получатель", value: index !== null ? `Новый одноразовый счёт № ${number}` : target },
+            ...(index !== null ? [{ label: "Адрес", value: target, mono: true },
+                { label: "Проверка в сети", value: skipped ? `счёт не использовался (пропущено занятых: ${skipped})` : "счёт не использовался" }] : []),
             { label: "Сумма", value: formatLgn(String(outMicro)) },
             { label: "Комиссия", value: "0,000783 LGN" },
         ], () => prepareUnshield50(k, view, view.notes, target, outMicro), false, warnings, height => {
             if (index === null) return;
-            keepExit50({ domain: net.domain, index, address: target, amount: outMicro, height, at: Date.now() });
+            keepExit50({ domain: net.domain, index, number, address: target, amount: outMicro, height, at: Date.now() });
             setExits(exits50(net.domain));
         });
+    }
+    async function findExits() {
+        if (busy || !valid()) return;
+        lock(true); say("Ищем одноразовые счета вывода…");
+        try {
+            const found = await recoverExits50({
+                address: i => address27(session.secrets, net.domain, i),
+                lookup: a => chain.balance(a),
+            });
+            if (!valid()) return;
+            for (const f of found)
+                if (!exits50(net.domain).some(e => e.index === f.index))
+                    keepExit50({ domain: net.domain, index: f.index, number: f.n, address: f.address, amount: Number(f.balance), recovered: true, at: Date.now() });
+            setExits(exits50(net.domain));
+            say(found.length ? `Найдено счетов: ${found.length}.` : "Одноразовых счетов вывода в сети не найдено.");
+        } finally { if (valid()) lock(false); }
     }
     let validTo = false;
     try { parseAddress50(to); validTo = true; } catch { /* not a shielded address */ }
@@ -265,14 +291,19 @@ export function Shielded() {
             </label>
             <p class="muted small">Готовая операция хранится на устройстве. Вкладка должна оставаться открытой до отправки.</p>
         <//>
-        ${exits.length > 0 && html`<${Card} title="Выводы на одноразовые счета">
-            <p>Эти счета не связаны с вашим основным адресом. Если перевести с них средства на основной адрес, связь появится снова.</p>
+        <${Card} title="Выводы на одноразовые счета">
+            ${exits.length > 0 && html`<p>Эти счета не связаны с вашим основным адресом. Если перевести с них средства на основной адрес, связь появится снова.</p>`}
             ${exits.map(e => html`<div key=${e.index + ":" + e.at}>
-                <p>Счёт № ${e.index} · ${formatLgn(String(e.amount))}${Number.isSafeInteger(e.height) ? ` · блок ${e.height}` : ""}</p>
+                <p>Счёт № ${exitNumber50(e.index)} · ${e.recovered ? "найден в сети" : formatLgn(String(e.amount))}${Number.isSafeInteger(e.height) ? ` · блок ${e.height}` : ""}</p>
                 <code class="rid-full">${e.address}</code>
-                <${Button} kind="secondary" disabled=${busy} onClick=${() => setSpendExit({ index: e.index, address: e.address })}>Перевести с этого счёта<//>
+                <${Button} kind="secondary" disabled=${busy} onClick=${() => setSpendExit({ index: e.index, address: e.address, number: exitNumber50(e.index) })}>Перевести с этого счёта<//>
             </div>`)}
-        <//>`}
+            <details><summary>Восстановить список после переустановки или в другом браузере</summary>
+                <p class="muted small">Кошелёк по очереди запросит у шлюза балансы ваших одноразовых счетов, пока не встретит пять неиспользованных подряд.
+                   Шлюз и Cloudflare увидят, что эти счета запрашивал один и тот же посетитель. Если это важно, сделайте это через Tor Browser.</p>
+                <${Button} kind="secondary" disabled=${busy || !net} onClick=${() => findExits().catch(e => fail(e?.message ?? "Поиск не выполнен."))}>Найти выводы в сети<//>
+            </details>
+        <//>
         ${pending.length > 0 && html`<${Card} title="Ожидают включения">
             <p>Операции хранятся только на этом устройстве. Не очищайте данные сайта, пока они не включены в блок.</p>
             ${pending.map(p => html`<div key=${p.op.nf[0]}>

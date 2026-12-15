@@ -439,7 +439,7 @@ export function Send({ single = null, initialRecipient = "" } = {}) {
         <${ScreenHeader} title="Отправить LGN" />
 
         <${Card}>
-            ${single && html`<p>Списание с разового адреса № ${single.index}</p><code class="rid-full">${fromRid}</code>`}
+            ${single && html`<p>Списание с разового адреса № ${single.number ?? single.index}</p><code class="rid-full">${fromRid}</code>`}
             ${!testnet21 && html`<label class="field">
                 <span class="field-label">Счёт списания</span>
                 <select class="field-input" value=${addressMode} disabled=${busy || once} onChange=${e => {

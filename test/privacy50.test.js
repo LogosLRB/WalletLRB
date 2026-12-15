@@ -3,6 +3,7 @@ import { describe, it, expect, vi, afterEach } from "vitest";
 import {
     isRound50, roundDown50, shieldWarnings50, exitWarnings50, randomDelay50, wait50, parseTrace50,
     connection50, wasmAvailable50, MIN_OPS50, MIN_AGE50, DELAY50,
+    plural50, freshExit50, recoverExits50, reserveExit50, exitNumber50, EXIT_BASE50,
 } from "../src/privacy50.js";
 import { FEE50 } from "../src/shielded50.js";
 
@@ -27,7 +28,7 @@ describe("privacy50 amounts", () => {
 describe("privacy50 shield warnings", () => {
     it("warns about a small pool and a non-round public amount", () => {
         const w = shieldWarnings50({ state: { ops: 3 }, amount: 9217 });
-        expect(w.join(" ")).toMatch(/всего 3 операций/);
+        expect(w.join(" ")).toMatch(/всего 3 операции\./);
         expect(w.join(" ")).toMatch(/0,0092 LGN/);
     });
     it("is silent for a round amount in a large pool", () => {
@@ -118,5 +119,70 @@ describe("privacy50 connection", () => {
         expect(wasmAvailable50()).toBe(true);
         vi.stubGlobal("WebAssembly", undefined);
         expect(wasmAvailable50()).toBe(false);
+    });
+});
+
+describe("privacy50 Russian plurals", () => {
+    it("picks the right form", () => {
+        const f = ["операция", "операции", "операций"];
+        expect([0, 1, 2, 4, 5, 11, 12, 14, 21, 22, 25, 101, 111].map(n => plural50(n, f))).toEqual(
+            ["операций", "операция", "операции", "операции", "операций", "операций", "операций", "операций", "операция", "операции", "операций", "операция", "операций"]);
+    });
+    it("says 'только что' for a note from the last block", () => {
+        const w = exitWarnings50({ state: big, height: 100, spends: [{ value: 5_000_000, height: 100 }], amount: 1_000_000, fresh: true });
+        expect(w.join(" ")).toMatch(/Нота пришла только что/);
+        const one = exitWarnings50({ state: big, height: 101, spends: [{ value: 5_000_000, height: 100 }], amount: 1_000_000, fresh: true });
+        expect(one.join(" ")).toMatch(/1 блок назад/);
+    });
+});
+
+describe("privacy50 exit accounts", () => {
+    const addr = i => "lrbpq2_" + i;
+    it("never reuses an account the chain has seen, even with a fresh local counter", async () => {
+        const used = new Set([addr(EXIT_BASE50 + 1), addr(EXIT_BASE50 + 2)]);
+        let last = 0;
+        const afters = [];
+        const reserve = async after => { afters.push(after); last = Math.max(last, after) + 1; return last; };
+        const lookup = async a => used.has(a) ? { balance: a.endsWith("1") ? "0" : "5", nonce: a.endsWith("1") ? "3" : "0" } : { balance: "0", nonce: "0" };
+        const r = await freshExit50({ reserve, address: addr, lookup });
+        expect(r).toEqual({ n: 3, index: EXIT_BASE50 + 3, address: addr(EXIT_BASE50 + 3), skipped: 2 });
+        expect(afters).toEqual([0, 1, 2]);
+    });
+    it("refuses after too many used accounts in a row and on a broken counter", async () => {
+        let last = 0;
+        const reserve = async after => (last = Math.max(last, after) + 1);
+        await expect(freshExit50({ reserve, address: addr, lookup: async () => ({ balance: "1", nonce: "0" }), limit: 4 }))
+            .rejects.toThrow(/Подряд 4/);
+        await expect(freshExit50({ reserve: async () => 0, address: addr, lookup: async () => ({ balance: "0", nonce: "0" }) }))
+            .rejects.toThrow(/вне диапазона/);
+        await expect(freshExit50({ reserve: async () => 1, address: addr, lookup: async () => ({}) , limit: 2 }))
+            .rejects.toThrow();
+    });
+    it("keeps exit accounts apart from stealth indices", () => {
+        expect(EXIT_BASE50).toBe(0x40000000);
+        expect(exitNumber50(EXIT_BASE50 + 7)).toBe(7);
+        expect(exitNumber50(5)).toBe(5);
+    });
+    it("recovers used exit accounts until five unused in a row", async () => {
+        const used = new Set([1, 2, 4, 9].map(n => addr(EXIT_BASE50 + n)));
+        const asked = [];
+        const lookup = async a => { asked.push(a); return used.has(a) ? { balance: "10", nonce: "0" } : { balance: "0", nonce: "0" }; };
+        const found = await recoverExits50({ address: addr, lookup });
+        expect(found.map(f => f.n)).toEqual([1, 2, 4, 9]);
+        expect(asked.length).toBe(14);
+    });
+    it("reserves exit numbers from a local counter per wallet and network", async () => {
+        await import("fake-indexeddb/auto");
+        const root = { ed25519Pub: new Uint8Array(32).fill(1), mlDsaPk: new Uint8Array(1952).fill(2) };
+        const other = { ed25519Pub: new Uint8Array(32).fill(3), mlDsaPk: new Uint8Array(1952).fill(2) };
+        const d = "ab".repeat(32), e = "cd".repeat(32);
+        expect(await reserveExit50(root, d)).toBe(1);
+        expect(await reserveExit50(root, d)).toBe(2);
+        expect(await reserveExit50(root, d, 10)).toBe(11);
+        expect(await reserveExit50(root, d, 3)).toBe(12);
+        expect(await reserveExit50(root, e)).toBe(1);
+        expect(await reserveExit50(other, d)).toBe(1);
+        await expect(reserveExit50(root, "zz")).rejects.toThrow(/Сеть/);
+        await expect(reserveExit50(root, d, -1)).rejects.toThrow(/диапазона/);
     });
 });
