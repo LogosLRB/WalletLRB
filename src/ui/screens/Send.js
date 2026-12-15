@@ -31,6 +31,7 @@ import { checkedRecipient, paymentAddress, paymentAddressCode } from "../../paym
 import { useAnon504, runAnon504, clearJob504, loadAnon504 } from "../anon504.js";
 import {
     recipient504, plan504, privacy504, feeLine504, feeParts504, visibility504, anonymousMax504, operations504,
+    anonymousCheck504, refreshAfterJob504,
 } from "../../send504.js";
 import { buildable50, MAX50 } from "../../shielded50.js";
 import { plural50 } from "../../privacy50.js";
@@ -39,6 +40,7 @@ import { Connection504 } from "../Connection504.js";
 const listOf504 = items => html`<ul>${items.map((t, i) => html`<li key=${i}>${t}</li>`)}</ul>`;
 const shortAnon504 = a => a.slice(0, 18) + "…" + a.slice(-10);
 const memoBytes504 = m => new TextEncoder().encode(m).length;
+const refreshed504 = new Set();   // anonymous jobs after which the open balance was already read again
 
 const EXPLORER_BASE = "https://logosblockchain.com/explorer/";
 
@@ -196,26 +198,32 @@ export function Send({ single = null, initialRecipient = "" } = {}) {
         : [])] : [];
     const anonMax = anonReady ? anonymousMax504(anon.view.notes, anon.fee ?? 0) : 0;
     const job = shielded504 ? anon.job : null;
-    // After an anonymous payment (or its failure) the open balance may have changed (top-up): read it again.
+    // The open balance changes only when a public deposit (top-up) was sent: read it again then, once per job.
+    // After a fully anonymous payment no account request is made (it would link the payment to the address by time).
     useEffect(() => {
-        if (job?.done || job?.error) { setHybridBalance(null); setAppState({ head: null }); reload(i => i + 1); }
-    }, [job?.done, job?.error]);
+        if (!refreshAfterJob504(job) || refreshed504.has(job.id)) return;
+        refreshed504.add(job.id);
+        setHybridBalance(null); setAppState({ head: null }); reload(i => i + 1);
+    }, [job?.id, job?.running, job?.depositSent]);
 
     async function submitAnonymous() {
         if (active.current || job?.running) return;
         setErr(null);
         clearJob504();
         if (!app.chain || !app.session || !app.head || !fromRid) { setErr("Дождитесь получения параметров сети."); return; }
+        const blocked = anonymousCheck504({ target, fromRid, amount: amount504, memoBytes: memoBytes504(memo), plan,
+            contactSelected: !!contact, contactError: contact && ![target?.address, target?.raw, recipient.trim()].includes(contact.address)
+                ? "Адрес отличается от полного адреса сохранённого контакта." : null,
+            unresolved: anon.unresolved ?? 0 });
+        if (blocked && (anon.unresolved || contact)) { setErr(blocked); return; }
         if (!anonReady) {
             setErr(anon.status === "nowasm" ? "Браузер отключил WebAssembly: анонимные переводы недоступны."
-                : anon.status === "error" ? "Анонимный баланс не проверен: " + anon.error : "Анонимный баланс ещё проверяется. Подождите несколько секунд.");
+                : anon.status === "error" || anon.status === "stale" ? "Анонимный баланс не проверен: " + anon.error + " Нажмите «Обновить счёт»."
+                : "Анонимный баланс ещё проверяется. Подождите несколько секунд.");
             return;
         }
         if (buildIssue) { setErr(buildIssue); return; }
-        if (target.kind === "ordinary" && target.address === fromRid) { setErr("Адрес получателя должен отличаться от вашего адреса."); return; }
-        if (!amount504) { setErr("Укажите сумму больше нуля, не больше 6 знаков после запятой."); return; }
-        if (target.kind === "anonymous" && memoBytes504(memo) > 39) { setErr("Сообщение слишком длинное: не больше 39 байт (около 19 русских букв)."); return; }
-        if (!plan?.ok) { setErr(plan?.message ?? "Перевод невозможен."); return; }
+        if (blocked) { setErr(blocked); return; }
         const ops = operations504(plan);
         const fields = [
             { label: "Получатель", value: target.kind === "anonymous" ? shortAnon504(target.address) : target.address, mono: true },
@@ -226,6 +234,7 @@ export function Send({ single = null, initialRecipient = "" } = {}) {
             { label: "Комиссия", value: formatLgn(plan.fee.total) + (ops > 1 ? ` (${ops} ${plural50(ops, ["операция", "операции", "операций"])})` : "") },
             ...(plan.fromOpen ? [{ label: "Спишется с открытого баланса", value: formatLgn(plan.fromOpen) }] : []),
             ...(plan.fromAnonymous ? [{ label: "Спишется с анонимного баланса", value: formatLgn(plan.fromAnonymous) }] : []),
+            ...(plan.fromOpen && plan.fromAnonymous ? [{ label: "Всего спишется", value: formatLgn(plan.fromOpen + plan.fromAnonymous) }] : []),
             { label: "Останется на анонимном балансе", value: formatLgn(plan.anonymousAfter) },
             { label: "Когда", value: delayOn ? "в случайный момент через 1–15 минут" : "сразу" },
         ];
@@ -249,9 +258,10 @@ export function Send({ single = null, initialRecipient = "" } = {}) {
         try {
             await runAnon504({
                 plan, to: target.address, memo: target.kind === "anonymous" ? memo : "", delay: delayOn,
-                pay: (deposit, value) => sendCommittedValue(chain, session.secrets, {
+                pay: (deposit, value, { onDispatch }) => sendCommittedValue(chain, session.secrets, {
                     confirmedDomain: chain.paymentNetworkDomain, from: fromRid, to: deposit, amount: value, fee: networkFee,
                     stillCurrent: () => getAppState().session === session && getAppState().chain === chain && !session.locked,
+                    onDispatch,
                 }),
             });
             if (mounted.current) { setAmountLgn(""); setMemo(""); setRecipient(""); setAnonChoice(false); }
@@ -285,6 +295,7 @@ export function Send({ single = null, initialRecipient = "" } = {}) {
     }
 
     function clearForm() {
+        setMemo(""); setAnonChoice(false); setDelayOn(false);
         setRecipient(initialRecipient);
         setContactAddress("");
         setAmountLgn("");
@@ -589,7 +600,8 @@ export function Send({ single = null, initialRecipient = "" } = {}) {
             <${Field}
                 label=${mainForm ? "Адрес получателя" : "Получатель (RID)"}
                 value=${recipient}
-                onInput=${v => { setRecipient(v); setErr(null); }}
+                onInput=${v => { if (memo && recipient504(v, app.chain?.paymentNetworkDomain).address !== target?.address) setMemo("");
+                    setRecipient(v); setErr(null); }}
                 placeholder=${mainForm ? "lrbpq2_…, lrbz50.… или lrbs1_…" : "Введите полный RID"}
                 disabled=${busy || waiting || !!initialRecipient || !!ticket?.once}
                 autocapitalize="off"
@@ -671,7 +683,9 @@ export function Send({ single = null, initialRecipient = "" } = {}) {
             </label>`}
 
             ${anonymous && html`<div class="send-summary" data-testid="anon-summary">
-                ${!anonReady && html`<p role="status">${anon.status === "off" ? "Анонимные переводы в этой сети не включены."
+                ${!anonReady && html`<p role="status" data-testid="anon-not-ready">${anon.unresolved ? anonymousCheck504({ unresolved: anon.unresolved })
+                    : anon.status === "stale" ? "Анонимный баланс не удалось обновить: " + anon.error + " Нажмите «Обновить счёт»."
+                    : anon.status === "off" ? "Анонимные переводы в этой сети не включены."
                     : anon.status === "nowasm" ? "Анонимные переводы недоступны: браузер отключил WebAssembly."
                     : anon.status === "error" ? "Анонимный баланс не проверен: " + anon.error : "Проверяем анонимный баланс…"}</p>`}
                 ${buildIssue && html`<${Notice} kind="warn">${buildIssue}<//>`}
@@ -710,7 +724,7 @@ export function Send({ single = null, initialRecipient = "" } = {}) {
             ${job.running && html`<p role="status" data-testid="send-progress">${job.text}</p>
                 <progress class="send-progress" max=${job.of} value=${Math.max(0, job.step - 0.5)}></progress>`}
             ${job.done && html`<p role="status" data-testid="send-done">${job.done.heights.length > 1
-                ? `Готово. Пополнение — в блоке ${job.done.heights[0]}, перевод — в блоке ${job.done.heights.at(-1)}.`
+                ? `Готово. ${job.plan?.steps?.[0]?.kind === "merge" ? "Объединение частей баланса" : "Пополнение"} — в блоке ${job.done.heights[0]}, перевод — в блоке ${job.done.heights.at(-1)}.`
                 : `Готово. Перевод в блоке ${job.done.heights[0]}.`}</p>`}
             ${job.error && html`<${Notice} kind="error">${job.error}<//>`}
             ${!job.running && html`<${Button} kind="secondary" onClick=${clearJob504}>Скрыть<//>`}

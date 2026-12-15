@@ -171,10 +171,12 @@ export function randomDelay50() {
 export async function wait50(ms, { stillCurrent = () => true, onTick = () => {} } = {}) {
     const end = Date.now() + ms;
     while (Date.now() < end) {
-        if (!stillCurrent()) throw new Error("Сеанс изменился. Операция сохранена на устройстве и не отправлена.");
+        if (!stillCurrent()) throw new Error("Сеанс изменился. Операция не отправлена.");
         onTick(Math.ceil((end - Date.now()) / 1000));
         await new Promise(r => setTimeout(r, Math.min(1000, Math.max(0, end - Date.now()))));
     }
+    // v50.4: the session may have been locked during the last tick.
+    if (!stillCurrent()) throw new Error("Сеанс изменился. Операция не отправлена.");
 }
 
 /** Parses Cloudflare's /cdn-cgi/trace: the key exchange of THIS browser's TLS connection. */

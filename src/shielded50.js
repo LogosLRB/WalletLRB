@@ -210,6 +210,14 @@ export async function scan50(chain, k, onProgress) {
     const { root } = await call50(5, { leaves: cms });
     need(root === st.root, "Дерево нот не совпало с корнем узла. Повторите позже.");
     const spent = new Set(leaves.flatMap(l => l.nf));
+    // v50.4: every included operation by its first nullifier (both nullifiers, both commitments, height), so that a
+    // kept operation can be matched with what the chain actually included (status50), from the same full download.
+    const ops = new Map();
+    for (const l of leaves) {
+        const o = ops.get(l.nf[0]) ?? { nf: l.nf, cm: [null, null], height: l.height };
+        o.cm[l.j] = l.cm;
+        ops.set(l.nf[0], o);
+    }
     const notes = [];
     for (const l of leaves) {
         const n = await open50(k, l.enc, l.cm, k.domain);
@@ -219,7 +227,7 @@ export async function scan50(chain, k, onProgress) {
         notes.push({ index: l.index, value: n.value, rcm: n.rcm, memo: n.memo, rho: c.rho, nf: c.nf, cm: l.cm, height: l.height, spent: spent.has(c.nf) });
     }
     const balance = notes.filter(n => !n.spent).reduce((a, n) => a + n.value, 0);
-    return { root, count: st.count, leaves: cms, notes, balance, state: st, fee: fee50(st) };
+    return { root, count: st.count, leaves: cms, notes, balance, state: st, fee: fee50(st), ops, nullifiers: spent };
 }
 
 // ── operations ──
@@ -280,15 +288,38 @@ export async function prepareUnshield50(k, view, notes, rid, value) {
 }
 /** Submit to the node. Returns the node's answer; a known spend counts as done. */
 export async function submit50(chain, built) {
+    let r;
     try {
-        const r = await chain.shieldedSubmit(built.op);
-        need(r?.status === "queued" && (built.deposit ?? null) === (r.deposit ?? null), "Узел ответил неожиданно.");
-        return r;
+        r = await chain.shieldedSubmit(built.op);
     } catch (e) {
         if (e?.status === 409 && e.body?.status === "spent") return { status: "spent", height: e.body.height };
         const reason = e?.body?.reason ?? e?.body?.status ?? e?.message;
-        throw new Error("Узел не принял операцию: " + reason);
+        // v50.4: a 400/422 answer is the node's refusal (never included); anything else (no answer, 5xx) leaves the
+        // outcome unknown: the operation may have been accepted.
+        const refused = e?.status === 400 || e?.status === 422;
+        const err = new Error(refused ? "Узел не принял операцию: " + reason : "Ответ узла не получен: " + reason);
+        err.outcome = refused ? "rejected" : "unknown";
+        throw err;
     }
+    if (!(r?.status === "queued" && (built.deposit ?? null) === (r.deposit ?? null))) {
+        const err = new Error("Узел ответил неожиданно.");
+        err.outcome = "unknown";
+        throw err;
+    }
+    return r;
+}
+
+/**
+ * v50.4: where a kept operation stands in a scanned view.
+ * "included": the tree holds this operation's own two commitments under its two nullifiers (the proof binds them to
+ * its public fields, so no other operation can carry them); "conflict": one of its nullifiers was spent by a
+ * different operation (it can never be included); "absent": not in the chain yet.
+ */
+export function status50(view, op) {
+    const o = view?.ops?.get(op.nf[0]);
+    if (o && o.nf[1] === op.nf[1] && o.cm[0] === op.cm[0] && o.cm[1] === op.cm[1]) return { state: "included", height: o.height };
+    if (view?.nullifiers?.has(op.nf[0]) || view?.nullifiers?.has(op.nf[1])) return { state: "conflict" };
+    return { state: "absent" };
 }
 /** Wait until both nullifiers of the operation are published (re-submitting while queued). */
 export async function settle50(chain, built, { stillCurrent = () => true, timeoutMs = 20 * 60 * 1000, everyMs = 8000 } = {}) {
@@ -313,12 +344,18 @@ const KEY = "logos-shielded50-pending";
 export function pending50(domain) {
     try { return (JSON.parse(localStorage.getItem(KEY) || "[]")).filter(p => p?.domain === domain && p?.op?.nf); } catch { return []; }
 }
-export function remember50(domain, built) {
+export function remember50(domain, built, extra = {}) {
     const list = pending50(domain).filter(p => p.op.nf[0] !== built.op.nf[0]);
-    list.push({ domain, op: built.op, deposit: built.deposit ?? null, kind: built.kind, at: Date.now() });
+    list.push({ domain, op: built.op, deposit: built.deposit ?? null, kind: built.kind, at: Date.now(), ...extra });
     // An operation is ~200 KB. Throws when the device cannot keep it: no value may move then.
     localStorage.setItem(KEY, JSON.stringify(list.slice(-6)));
     need(pending50(domain).some(p => p.op.nf[0] === built.op.nf[0]), "Не удалось сохранить операцию на устройстве.");
+}
+/** v50.4: records what happened to a kept operation (sent: submitted to the node; depositTx: deposit payment dispatched). */
+export function mark50(domain, nf, patch) {
+    let all = [];
+    try { all = JSON.parse(localStorage.getItem(KEY) || "[]"); } catch { all = []; }
+    localStorage.setItem(KEY, JSON.stringify(all.map(p => p?.domain === domain && p?.op?.nf?.[0] === nf ? { ...p, ...patch } : p)));
 }
 export function forget50(domain, nf) {
     let all = [];

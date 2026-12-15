@@ -25,8 +25,10 @@ function AnonBalance({ anon }) {
         ${anon.status === "nowasm" ? html`<small class="muted">Браузер отключил WebAssembly (например, Tor Browser на уровне
             «Безопаснее»). Для анонимных переводов нужен уровень «Стандартный».</small>`
         : anon.status === "error" ? html`<small class="muted" role="status">Не удалось проверить: ${anon.error}</small>`
+        : anon.status === "stale" ? html`<small class="muted" role="status">Не обновлён: ${anon.error} Нажмите «Обновить».</small>`
         : anon.status === "loading" ? html`<small class="muted" role="status">Считаем анонимный баланс${anon.progress ? ` (${anon.progress})` : ""}…</small>`
         : html`<small class="muted">Сумму, отправителя и получателя анонимного перевода видят только участники.</small>`}
+        ${anon.notice && html`<small class="muted" role="status">${anon.notice}</small>`}
         ${anon.kept > 0 && !anon.job?.running && html`<small class="muted">Ожидают отправки на этом устройстве: ${anon.kept}.
             <a href="#/shielded" onClick=${e => { e.preventDefault(); setRoute("/shielded"); }}>Открыть</a></small>`}
     </div>`;

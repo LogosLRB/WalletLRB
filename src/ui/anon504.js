@@ -6,7 +6,7 @@ import { getAppState, subscribe, useAppState } from "./state.js";
 import { liveHead37 } from "../local_stealth37.js";
 import { keys50, dispose50, scan50, pending50, fee50 } from "../shielded50.js";
 import { wasmAvailable50, connection50 } from "../privacy50.js";
-import { reserved504, usable504, run504 } from "../anon504_run.js";
+import { reserved504, usable504, run504, reconcile504, unresolved504 } from "../anon504_run.js";
 
 const enabled = () => import.meta.env?.VITE_LOGOS_TESTNET21 === "1" && import.meta.env?.VITE_LOGOS_SHIELDED50 === "1";
 let cur = null;           // { session, chain, status, keys, view, error, progress, conn, gen }
@@ -30,7 +30,7 @@ const live = (session, chain, g) => g === gen && cur?.session === session && cur
 export async function loadAnon504({ force = false } = {}) {
     const { session, chain } = getAppState();
     if (!enabled() || !session || !chain || session.locked) return;
-    if (!force && cur?.session === session && cur?.chain === chain && cur.status !== "error") return;
+    if (!force && cur?.session === session && cur?.chain === chain && cur.status !== "error" && cur.status !== "stale") return;
     if (cur?.session !== session || cur?.chain !== chain) reset();
     const g = ++gen;
     const keep = cur;
@@ -52,9 +52,14 @@ export async function loadAnon504({ force = false } = {}) {
         }
         const view = await scan50(chain, keys, (n, total) => { if (ok()) set({ progress: `${n} из ${total}` }); });
         if (!ok()) return;
-        set({ status: "ready", view, progress: "", at: Date.now() });
+        // Kept operations: included ones are done, conflicting ones can never be included (v50.4).
+        const r = reconcile504(keys.domain, view);
+        set({ status: "ready", view, progress: "", at: Date.now(),
+            notice: r.conflicts.some(p => p.sent) ? "Одна из отправленных анонимных операций не выполнена: её части баланса потрачены другой операцией." : cur.notice ?? "" });
     } catch (e) {
-        if (ok()) set({ status: "error", error: e?.message ?? "Анонимный баланс не проверен.", progress: "" });
+        // A failed scan never shows an older balance as current: the view is kept only as "stale" and kept
+        // operations still exclude their parts (usable504).
+        if (ok()) set({ status: cur.view ? "stale" : "error", error: e?.message ?? "Анонимный баланс не проверен.", progress: "" });
     }
 }
 
@@ -72,19 +77,22 @@ export async function runAnon504(params) {
     const { session, chain } = getAppState();
     if (!cur || cur.session !== session || cur.chain !== chain || !cur.keys) throw new Error("Анонимный баланс ещё не проверен.");
     if (cur.job?.running) throw new Error("Дождитесь окончания предыдущего анонимного перевода.");
-    const job = { running: true, id: Date.now(), text: "Начинаем…", step: 0, of: params.plan.steps.length, plan: params.plan, to: params.to };
+    const job = { running: true, id: Date.now(), text: "Начинаем…", step: 0, of: params.plan.steps.length, plan: params.plan, to: params.to,
+        depositSent: false };
     set({ job });
     const mine = () => cur?.job?.id === job.id && cur.session === session && cur.chain === chain &&
         getAppState().session === session && !session.locked;
     try {
-        const r = await run504({ ...params, chain, keys: cur.keys, view: null,
+        const r = await run504({ ...params, chain, keys: cur.keys,
             stillCurrent: () => mine() && (params.stillCurrent?.() ?? true),
+            onDeposit: () => { if (mine()) set({ job: { ...cur.job, depositSent: true } }); },
             onProgress: p => { if (mine()) set({ job: { ...cur.job, text: p.text, step: p.step, of: p.of } }); } });
         if (mine()) set({ view: r.view, status: "ready", job: { ...cur.job, running: false, text: "", done: { heights: r.heights, at: Date.now() } } });
         return r;
     } catch (e) {
-        if (mine()) set({ job: { ...cur.job, running: false, text: "", error: e?.message ?? String(e) } });
-        if (cur?.session === session) loadAnon504({ force: true });
+        if (mine()) set({ ...(e?.view ? { view: e.view } : {}), ...(e?.stale ? { status: "stale" } : {}),
+            job: { ...cur.job, running: false, text: "", outcome: e?.outcome ?? "unknown", error: e?.message ?? String(e) } });
+        if (cur?.session === session && !e?.stale) loadAnon504({ force: true });
         throw e;
     }
 }
@@ -98,8 +106,10 @@ export function anonSnapshot504(s = cur) {
     const domain = s.keys?.domain ?? null;
     const kept = domain ? pending50(domain) : [];
     const view = s.view ? usable504(s.view, domain ? reserved504(domain) : null) : null;
+    const stale = s.status === "stale";
     return { status: s.status, error: s.error, progress: s.progress, conn: s.conn, keys: s.keys, address: s.keys?.address ?? null,
-        view, balance: view?.balance ?? null, fee: view ? fee50(view.state) : null, kept: kept.length, job: s.job ?? null };
+        view: stale ? null : view, balance: stale ? null : view?.balance ?? null, fee: view ? fee50(view.state) : null,
+        kept: kept.length, unresolved: domain ? unresolved504(domain).length : 0, notice: s.notice ?? "", job: s.job ?? null };
 }
 
 /** Hook: the anonymous balance of the current session; starts the first scan. */

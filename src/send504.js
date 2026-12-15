@@ -68,13 +68,16 @@ export function plan504({ final, amount, notes, openBalance, ordinaryFee, shield
     const anonymous = f.reduce((a, n) => a + n.value, 0);
     const need = amount + shieldedFee;
     // Every shielded operation pays its fee out of the anonymous balance; the top-up deposit is an ordinary payment.
+    const inputs = { final, amount, openBalance, ordinaryFee, round };
     const done = (steps, fromOpen, topUp) => {
         const ops = steps.length;
         const ordinary = topUp ? ordinaryFee : 0;
         const anonymousAfter = anonymous + topUp - amount - ops * shieldedFee;
+        // How much each balance goes down. With a top-up the existing anonymous parts may pay a share too
+        // (mixed funding); a round top-up larger than needed leaves the rest on the anonymous balance.
+        // fromOpen + fromAnonymous = amount + fee.total + what stays added to the anonymous balance.
         return { ok: true, final, steps, ops, shieldedFee, amount, fromOpen, topUp, anonymousBefore: anonymous, anonymousAfter,
-            // Without a top-up: how much the anonymous balance goes down (amount and fees).
-            fromAnonymous: topUp ? null : anonymous - anonymousAfter,
+            fromAnonymous: Math.max(0, anonymous - anonymousAfter), inputs,
             fee: { ordinary, shielded: ops * shieldedFee, total: ordinary + ops * shieldedFee } };
     };
     // 1. One operation from the anonymous balance.
@@ -98,6 +101,44 @@ export function plan504({ final, amount, notes, openBalance, ordinaryFee, shield
             lgn(anonymous) + ") мало, а для пополнения нужно " + lgn(exact + ordinaryFee) + " на открытом балансе." };
     return done([{ kind: "shield", value: topUp }, { kind: final }], topUp + ordinaryFee, topUp);
 }
+
+/**
+ * True when two plans move the same value the same way: steps (and top-up amount), public debit and fee total.
+ * The executor re-plans from a fresh scan before moving value and stops when this is false.
+ */
+export function same504(a, b) {
+    return !!(a?.ok && b?.ok && a.final === b.final && a.amount === b.amount && a.topUp === b.topUp && a.fromOpen === b.fromOpen &&
+        a.fee.total === b.fee.total && a.steps.length === b.steps.length &&
+        a.steps.every((s, i) => s.kind === b.steps[i].kind && (s.value ?? null) === (b.steps[i].value ?? null)));
+}
+
+/** Plain description of a plan change, for the message that asks for a new confirmation. */
+export function changed504(before, after, fmt = lgn) {
+    if (!after?.ok) return "Анонимный баланс изменился после подтверждения, и перевод в прежнем виде невозможен" +
+        (after?.message ? ": " + after.message : ".");
+    const top = p => p.topUp ? `пополнение ${fmt(p.topUp)}` : "без пополнения";
+    return `Анонимный баланс изменился после подтверждения: теперь ${top(after)}, комиссия ${fmt(after.fee.total)}` +
+        ` (было: ${top(before)}, ${fmt(before.fee.total)}).`;
+}
+
+/**
+ * Checks before the confirmation dialog of an anonymous payment; returns the reason in plain words or null.
+ * contactError: the result of checkedRecipient() for a selected verified contact (it must match the recipient).
+ * unresolved: kept operations whose outcome is unknown (a second payment could pay twice).
+ */
+export function anonymousCheck504({ target, fromRid, amount, memoBytes = 0, plan, contactSelected = false, contactError = null, unresolved = 0 }) {
+    if (unresolved > 0) return "Предыдущая анонимная операция отправлена, но ещё не подтверждена. Чтобы не заплатить дважды, " +
+        "дождитесь его включения в блок и нажмите «Обновить счёт».";
+    if (contactSelected && contactError) return contactError + " Снимите выбор контакта или выберите другой.";
+    if (target?.kind === "ordinary" && target.address === fromRid) return "Адрес получателя должен отличаться от вашего адреса.";
+    if (!amount) return "Укажите сумму больше нуля, не больше 6 знаков после запятой.";
+    if (target?.kind === "anonymous" && memoBytes > 39) return "Сообщение слишком длинное: не больше 39 байт (около 19 русских букв).";
+    if (!plan?.ok) return plan?.message ?? "Перевод невозможен.";
+    return null;
+}
+
+/** The open balance is read again after an anonymous payment only if a public deposit was actually sent. */
+export const refreshAfterJob504 = job => !!(job && !job.running && job.depositSent);
 
 /** Ordinary payment: amount plus the network fee from the open balance. */
 export function ordinaryPlan504({ amount, openBalance, fee }) {
