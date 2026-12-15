@@ -42,6 +42,7 @@ function AnonJob({ anon }) {
 }
 
 // v50.4: the receive screen shows both addresses, each with copy, QR code and one sentence on when to use it.
+// The anonymous address carries the ML-KEM key (QR version 30): copying is the main action, the QR code is folded.
 function ReceiveAddresses({ rid, anon }) {
     return html`<${Card} title="Обычный адрес">
             <div data-testid="receive-open">
@@ -56,11 +57,14 @@ function ReceiveAddresses({ rid, anon }) {
             <div data-testid="receive-anon">
             ${anon.address ? html`
                 <code class="rid-full" title=${anon.address}>${shortAnon(anon.address)}</code>
-                <${CopyPill} text=${anon.address} label="Скопировать анонимный адрес" />
                 <p>Для анонимных переводов: сумму и отправителя увидите только вы. Адрес постоянный — его можно
                     давать многим, отдельный адрес на каждый платёж не нужен.</p>
-                <${QrCode} text=${anon.address} label="QR-код анонимного адреса" />
+                <${CopyPill} primary text=${anon.address} label="Скопировать адрес" />
                 <p class="muted small">Код сверки: ${paymentAddressCode(anon.address)}</p>
+                <details data-testid="receive-anon-qr"><summary>Показать QR-код</summary>
+                    <p class="muted small">QR-код большой: если телефон его не читает, скопируйте адрес.</p>
+                    <${QrCode} text=${anon.address} label="QR-код анонимного адреса" />
+                </details>
                 <details><summary>Показать адрес целиком</summary><code class="rid-full">${anon.address}</code></details>`
             : anon.status === "nowasm" ? html`<p>Анонимный адрес недоступен: браузер отключил WebAssembly.</p>`
             : anon.status === "error" ? html`<p role="status">Анонимный адрес не получен: ${anon.error}</p>`

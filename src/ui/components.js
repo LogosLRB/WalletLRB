@@ -120,7 +120,7 @@ export function KvRow(props) {
  * is unavailable (e.g., insecure origin).
  */
 export function CopyPill(props) {
-    const { text, label } = props;
+    const { text, label, primary = false } = props;
     const [copied, setCopied] = useState(false);
     async function onCopy() {
         try {
@@ -144,8 +144,9 @@ export function CopyPill(props) {
             /* swallow — best-effort */
         }
     }
-    return html`<button type="button" class="copy-pill" onClick=${onCopy}>
-        ${copied ? "скопировано" : label ?? "скопировать"}
+    // v50.4: `primary` makes it the main button of a card (the anonymous receive address).
+    return html`<button type="button" class=${primary ? "btn btn-primary" : "copy-pill"} onClick=${onCopy}>
+        ${copied ? (primary ? "Скопировано" : "скопировано") : label ?? "скопировать"}
     </button>`;
 }
 
