@@ -44,7 +44,8 @@ function AnonJob({ anon }) {
         : job.outcome === "unknown" ? "Анонимный перевод: результат пока неизвестен. " + job.error
         : job.outcome === "not-sent" ? "Анонимный перевод не отправлен: " + job.error
         : "Анонимный перевод не выполнен: " + job.error;
-    return html`<p role="status" data-testid="anon-job">${text} <button type="button" class="signature-check" onClick=${clearJob504}>Скрыть</button></p>`;
+    return html`<p role="status" data-testid="anon-job">${text} ${job.outcome !== "unknown" &&
+        html`<button type="button" class="signature-check" onClick=${() => clearJob504()}>Скрыть</button>`}</p>`;
 }
 
 // v50.4: the receive screen shows both addresses, each with copy, QR code and one sentence on when to use it.

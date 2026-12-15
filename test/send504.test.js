@@ -7,7 +7,7 @@ import { committedPaymentRid } from "../src/tx.js";
 import { stealthRid } from "../src/once44.js";
 import {
     keys50, scan50, call50, fee50, buildable50, prepareShield50, prepareTransfer50, FEE50, PREFIX50,
-    prepareUnshield50, remember50, mark50, pending50, status50, settle50, forget50,
+    prepareUnshield50, remember50, mark50, pending50, status50, settle50, forget50, archived50, KEEP50,
 } from "../src/shielded50.js";
 import { isRound50, MIN_OPS50 } from "../src/privacy50.js";
 import {
@@ -15,10 +15,11 @@ import {
     visibility504, anonymousMax504, lgn, anonymousCheck504, refreshAfterJob504, same504, changed504,
 } from "../src/send504.js";
 import {
-    run504, one504, reserved504, usable504, unresolved504, reconcile504, depositAction504, spendable504, scope504, adopt504,
-    due504, payDeposit504, settleJob504, UNRESOLVED504,
+    run504, one504, retry504, reserved504, usable504, unresolved504, reconcile504, spendable504, scope504, guard504,
+    due504, reserveDeposit504, settleJob504, terminal504, migrateExits504, expiresAt504, EXPIRY504, selection504,
 } from "../src/anon504_run.js";
-import { exits50 } from "../src/privacy50.js";
+import { exits50, keepExit50 } from "../src/privacy50.js";
+import { acquire504, reset504, write504, OTHER_TAB504 } from "../src/anon504_lock.js";
 
 const domain = "ab".repeat(32);
 const FEE = 783;
@@ -30,9 +31,21 @@ const root = tag => {
 };
 const note = (value, extra = {}) => ({ value, spent: false, height: 1, nf: "nf" + value + (extra.tag ?? ""), ...extra });
 
+// A LockManager like navigator.locks (exclusive, ifAvailable), shared by the "tabs" of one browser profile.
+function lockManager() {
+    const held = new Set();
+    return { held, request(name, opts, cb) {
+        if (held.has(name)) return Promise.resolve(cb(null));
+        held.add(name);
+        return Promise.resolve(cb({ name }));
+    } };
+}
+const browser = lockManager();
+
 // localStorage for remember50/pending50 under node.
 const store = new Map();
-beforeAll(() => {
+beforeAll(async () => {
+    expect(await acquire504({ locks: browser })).toEqual({ held: true });
     globalThis.localStorage = { getItem: k => store.get(k) ?? null, setItem: (k, v) => store.set(k, String(v)), removeItem: k => store.delete(k) };
 });
 afterAll(() => { delete globalThis.localStorage; });
@@ -239,6 +252,23 @@ describe("send504 privacy lines", () => {
 });
 
 describe("send504 checks before confirmation (review #3, #5, #11)", () => {
+    it("pays a deposit only from a fresh 'queued' answer that states its balance, never more than confirmed", () => {
+        const op = { pub_in: 510_000 };
+        expect(due504(op, { status: "queued", deposit_balance: "0" })).toBe(510_000n);
+        expect(due504(op, { status: "queued", deposit_balance: "10000" })).toBe(500_000n);
+        expect(due504(op, { status: "queued", deposit_balance: "900000" })).toBe(0n);
+        // review 3 #2: "spent" (or anything not queued) never leads to a payment; a missing balance is refused
+        for (const bad of [{ status: "spent", height: 123 }, { status: "queued" }, {}, null])
+            expect(() => due504(op, bad)).toThrow(/не поставил|неверный баланс/);
+        for (const bad of ["-100000", "1e5", "", " 1", -1, 1.5, "18446744073709551616", {}, null])
+            expect(() => due504(op, { status: "queued", deposit_balance: bad }), String(bad)).toThrow(/неверный баланс депозита/);
+    });
+    it("clears a job only after a terminal outcome (review 3 #11)", () => {
+        expect(terminal504({ running: false, outcome: "unknown" })).toBe(false);
+        expect(terminal504({ running: true })).toBe(false);
+        expect(terminal504({ running: false, outcome: "done" })).toBe(true);
+        expect(terminal504({ running: false, outcome: "not-sent" })).toBe(true);
+    });
     const target = { kind: "ordinary", address: "lrbpq2_other" };
     const plan = { ok: true };
     it("refuses a recipient that differs from the selected verified contact", () => {
@@ -271,25 +301,6 @@ describe("send504 checks before confirmation (review #3, #5, #11)", () => {
         expect(same504(old, fresh)).toBe(false);
         expect(changed504(old, fresh)).toMatch(/другие его части/);
     });
-    it("tells a retry of a kept shield what to do about its deposit (review #7)", () => {
-        const r = { kind: "shield", op: { pub_in: 510_000 } };
-        expect(depositAction504(r, { status: "queued", deposit_balance: "0" })).toBe("pay");
-        expect(depositAction504({ ...r, depositTx: "ab" }, { status: "queued", deposit_balance: "0" })).toBe("wait");
-        expect(depositAction504(r, { status: "queued", deposit_balance: "510000" })).toBe("none");
-        expect(depositAction504(r, { status: "spent" })).toBe("none");
-        // review 2 #4: a v50.3 record may have been paid: never "pay" on the absence of depositTx alone
-        expect(depositAction504({ ...r, legacy: true }, { status: "queued", deposit_balance: "0" })).toBe("unknown");
-    });
-    it("never pays more than the confirmed deposit (review 2 #1)", () => {
-        const op = { pub_in: 510_000 };
-        expect(due504(op, { deposit_balance: "0" })).toBe(510_000n);
-        expect(due504(op, { deposit_balance: "10000" })).toBe(500_000n);
-        expect(due504(op, { deposit_balance: "900000" })).toBe(0n);
-        expect(due504(op, {})).toBe(510_000n);   // no balance reported: at most the confirmed amount
-        for (const bad of ["-100000", "1e5", "", " 1", -1, 1.5, "18446744073709551616", {}])
-            expect(() => due504(op, { deposit_balance: bad }), String(bad)).toThrow(/неверный баланс депозита/);
-        expect(() => depositAction504({ kind: "shield", op }, { status: "queued", deposit_balance: "-100000" })).toThrow(/неверный баланс/);
-    });
 });
 
 // In-memory node: leaves and nullifiers as stored by the node; a shield waits for its public deposit.
@@ -321,6 +332,7 @@ function lab(fee = FEE50) {
             return { from, leaves: leaves.slice(from, from + limit) };
         },
         async shieldedNullifier(nf) { return { spent: nfs.get(nf) ?? null }; },
+        async head() { return { height, finalized: height }; },
         async balance() { node.balanceReads++; return { balance: "0" }; },
         async shieldedSubmit(op) {
             posts.push(op);
@@ -492,18 +504,6 @@ describe("send504 executor against the node's statement code (real proofs)", () 
             .toMatch(/не заплатить дважды/);
     }, 180_000);
 
-    it("reports a conflict, not success, when another operation spends the same part (review #2)", async () => {
-        store.clear();
-        const node = lab();
-        const view = await fund(node, alice, 1_000_000);
-        const rival = await prepareUnshield50(alice, view, view.notes, carolRid, 100_000);
-        node.hook = async op => { if (op.pub_in === 0 && op.nf[0] === rival.op.nf[0] && op !== rival.op) { node.hook = null; await node.include(rival.op); } };
-        await expect(run504({ chain: node.chain, keys: alice, plan: planFor(view), to: bob.address, pay: node.pay, ...fast }))
-            .rejects.toMatchObject({ outcome: "conflict", message: expect.stringMatching(/потрачены другой операцией/) });
-        expect((await scan50(node.chain, bob)).balance).toBe(0);
-        expect(pending50(A)).toEqual([]);
-    }, 180_000);
-
     it("re-plans from a fresh scan and moves nothing when the balance changed (review #6)", async () => {
         store.clear();
         const node = lab();
@@ -519,21 +519,6 @@ describe("send504 executor against the node's statement code (real proofs)", () 
         expect(node.posts.length).toBe(0);
     }, 180_000);
 
-    it("keeps the record of an unfunded top-up and does not pay twice on retry (review #7)", async () => {
-        store.clear();
-        const node = lab();
-        node.payMode = "fail";
-        await expect(run504({ chain: node.chain, keys: alice, plan: planFor(await scan50(node.chain, alice)), to: bob.address, pay: node.pay, ...fast }))
-            .rejects.toMatchObject({ outcome: "not-sent", message: expect.stringMatching(/^Пополнение не оплачено: .*Средства не списаны\.$/) });
-        const [kept] = pending50(A);
-        expect(kept).toMatchObject({ kind: "shield", sent: true });
-        expect(kept.depositTx).toBeUndefined();
-        expect(unresolved504(A)).toEqual([]);   // an unfunded shield cannot be included: it blocks nothing
-        expect(depositAction504(kept, node.replies[0])).toBe("pay");
-        mark50(A, kept.op.nf[0], { depositTx: "cd".repeat(32) });
-        expect(depositAction504(pending50(A)[0], node.replies[0])).toBe("wait");
-    }, 180_000);
-
     it("marks the balance stale and keeps spent parts excluded when the final scan fails (review #10)", async () => {
         store.clear();
         const node = lab();
@@ -544,28 +529,10 @@ describe("send504 executor against the node's statement code (real proofs)", () 
         expect(spendable504(view, A).balance).toBe(0);
         node.leavesFail = false;
         const fresh = await scan50(node.chain, alice);
-        const r = reconcile504(A, fresh);
+        const r = await reconcile504(A, fresh, { chain: node.chain });
         expect(r.done.length).toBe(1);
         expect(pending50(A)).toEqual([]);
         expect(fresh.balance).toBe(1_000_000 - FEE50 - 300_000 - FEE50);
-    }, 180_000);
-
-    it("leaves kept parts out on both screens and reconciles kept operations with the chain (review #2)", async () => {
-        store.clear();
-        const node = lab();
-        const view = await fund(node, alice, 1_000_000);
-        const merge = await prepareTransfer50(alice, view, view.notes, bob.address, 100_000);
-        remember50(A, merge, { sent: true });
-        expect(spendable504(view, A).balance).toBe(0);
-        expect(spendable504(view, A).notes.find(n => n.value > 0)).toMatchObject({ spent: true, reserved: true });
-        expect(status50(view, merge.op).state).toBe("absent");
-        const rival = await prepareUnshield50(alice, view, view.notes, carolRid, 100_000);
-        await node.include(rival.op);
-        const after = await scan50(node.chain, alice);
-        expect(status50(after, merge.op).state).toBe("conflict");
-        expect(status50(after, rival.op)).toMatchObject({ state: "included" });
-        expect(reconcile504(A, after).conflicts.length).toBe(1);
-        expect(pending50(A)).toEqual([]);
     }, 180_000);
 
     it("refuses a negative deposit balance from the node and pays nothing (review 2 #1)", async () => {
@@ -580,110 +547,6 @@ describe("send504 executor against the node's statement code (real proofs)", () 
         expect(paid).toBe(0);
     }, 180_000);
 
-    it("keeps kept operations per wallet: another wallet neither sees, adopts nor pays them (review 2 #2)", async () => {
-        store.clear();
-        const node = lab();
-        const B = scope504(bob);
-        expect(A).not.toBe(B);
-        const shield = await prepareShield50(alice, await scan50(node.chain, alice), 200_000);
-        const other = await prepareShield50(bob, await scan50(node.chain, bob), 300_000);
-        remember50(A, shield, { sent: true });
-        remember50(B, other, { sent: true });
-        expect(pending50(A).map(p => p.op.nf[0])).toEqual([shield.op.nf[0]]);   // writing B's record kept A's
-        expect(pending50(B).map(p => p.op.nf[0])).toEqual([other.op.nf[0]]);
-        // a v50.3 record (network only) of alice: bob's keys do not open it, alice's do
-        forget50(A, shield.op.nf[0]);
-        remember50(domain, shield);
-        await adopt504(bob);
-        expect(pending50(B).length).toBe(1);
-        expect(pending50(domain).length).toBe(1);
-        await adopt504(alice);
-        expect(pending50(domain)).toEqual([]);
-        expect(pending50(A)[0]).toMatchObject({ legacy: true, kind: "shield" });
-        expect(await payDeposit504({ scope: B, nf: shield.op.nf[0], due: 200_000n, pay: async () => { throw new Error("paid"); } }))
-            .toEqual({ state: "gone" });
-    }, 180_000);
-
-    it("pays one deposit once when two tabs confirm at the same time (review 2 #3)", async () => {
-        store.clear();
-        const node = lab();
-        const shield = await prepareShield50(alice, await scan50(node.chain, alice), 200_000);
-        remember50(A, shield, { sent: true });
-        const pays = [];
-        const pay = async (deposit, amount, { onDispatch }) => { pays.push(amount); onDispatch("ef".repeat(32)); return "ef".repeat(32); };
-        const tabs = await Promise.all([1, 2, 3].map(() => payDeposit504({ scope: A, nf: shield.op.nf[0], due: 200_000n, pay })));
-        expect(pays).toEqual([200_000n]);
-        expect(tabs.map(t => t.state).sort()).toEqual(["busy", "busy", "sent"]);
-        expect(pending50(A)[0].depositTx).toBe("ef".repeat(32));
-        expect(await payDeposit504({ scope: A, nf: shield.op.nf[0], due: 200_000n, pay })).toMatchObject({ state: "wait" });
-        expect(pays.length).toBe(1);
-    }, 180_000);
-
-    it("frees the next deposit attempt only after a certain refusal (review 2 #9)", async () => {
-        store.clear();
-        const node = lab();
-        const shield = await prepareShield50(alice, await scan50(node.chain, alice), 200_000);
-        remember50(A, shield, { sent: true });
-        const nf = shield.op.nf[0];
-        const refuse = async (d, a, { onDispatch }) => { onDispatch("aa".repeat(32)); throw Object.assign(new Error("Перевод отклонён."), { refused: true }); };
-        await expect(payDeposit504({ scope: A, nf, due: 200_000n, pay: refuse })).rejects.toMatchObject({ outcome: "not-sent" });
-        expect(pending50(A)[0].depositTx).toBe(null);
-        expect(depositAction504(pending50(A)[0], { status: "queued", deposit_balance: "0" })).toBe("pay");
-        const lost = async (d, a, { onDispatch }) => { onDispatch("bb".repeat(32)); throw new Error("Failed to fetch"); };
-        await expect(payDeposit504({ scope: A, nf, due: 200_000n, pay: lost })).rejects.toMatchObject({ outcome: "unknown" });
-        expect(depositAction504(pending50(A)[0], { status: "queued", deposit_balance: "0" })).toBe("wait");
-        expect(unresolved504(A)).toEqual([]);   // a top-up never blocks anonymous sends
-    }, 180_000);
-
-    it("treats a v50.3 transfer as unresolved on both screens (review 2 #4, #6)", async () => {
-        store.clear();
-        const node = lab();
-        const view = await fund(node, alice, 2_000_000);
-        await fund(node, alice, 2_000_000);
-        const v = await scan50(node.chain, alice);
-        const old = await prepareUnshield50(alice, v, v.notes, carolRid, 100_000);
-        remember50(domain, old);   // v50.3 format: no owner, no dispatch state
-        await expect(run504({ chain: node.chain, keys: alice, plan: planFor(view), to: bob.address, pay: node.pay, ...fast }))
-            .rejects.toMatchObject({ outcome: "not-sent", message: UNRESOLVED504 });
-        expect(pending50(A)[0]).toMatchObject({ legacy: true });
-        expect(unresolved504(A).length).toBe(1);
-        // the Shielded screen path: another note would be enough, but no second withdrawal is built
-        await expect(one504({ chain: node.chain, keys: alice, kind: "unshield", build: w => prepareUnshield50(alice, w, w.notes, carolRid, 100_000), ...fast }))
-            .rejects.toMatchObject({ outcome: "not-sent", message: UNRESOLVED504 });
-        expect(node.posts.length).toBe(0);
-        // once the chain shows it, it is done and the guard opens
-        await node.include(old.op);
-        const r = reconcile504(A, await scan50(node.chain, alice));
-        expect(r.done.map(p => p.legacy)).toEqual([true]);
-        expect(unresolved504(A)).toEqual([]);
-    }, 180_000);
-
-    it("settles a job whose answer was lost when a later scan shows the operation (review 2 #5)", async () => {
-        store.clear();
-        const node = lab();
-        const view = await fund(node, alice, 1_000_000);
-        node.mode = "busy";
-        const plan = planFor(view);
-        let job = { running: true, of: 1, plan, heights: [], await: null };
-        const e = await run504({ chain: node.chain, keys: alice, plan, to: bob.address, pay: node.pay, ...fast,
-            onSent: ({ step, kind, op }) => { job = { ...job, await: { step, kind, op: { nf: op.nf, cm: op.cm } } }; } }).catch(x => x);
-        job = { ...job, running: false, outcome: e.outcome, error: e.message };
-        expect(job.outcome).toBe("unknown");
-        expect(settleJob504(job, await scan50(node.chain, alice))).toBe(job);      // not in the chain yet: still unknown
-        await node.include(node.posts.at(-1));                                      // late inclusion
-        const later = await scan50(node.chain, alice);
-        const settled = settleJob504(job, later);
-        expect(settled).toMatchObject({ outcome: "done", error: "", done: { heights: [later.ops.get(node.posts.at(-1).nf[0]).height] } });
-        expect(reconcile504(A, later).done.length).toBe(1);
-        expect(unresolved504(A)).toEqual([]);
-        // an intermediate top-up found later: the transfer is reported as not sent; a conflict as not done
-        const mid = settleJob504({ ...job, of: 2, plan: { topUp: 310_000, shieldedFee: FEE50 } }, later);
-        expect(mid).toMatchObject({ outcome: "not-sent" });
-        expect(mid.error).toMatch(/^Пополнение выполнено \(блок \d+\): 0,309217 LGN на анонимном балансе\. Перевод не отправлен/);
-        const conflict = settleJob504({ ...job, await: { ...job.await, op: { nf: job.await.op.nf, cm: ["00".repeat(32), "11".repeat(32)] } } }, later);
-        expect(conflict).toMatchObject({ outcome: "conflict" });
-    }, 180_000);
-
     it("returns the verified view, so no second scan is needed after success (review 2 #7)", async () => {
         store.clear();
         const node = lab();
@@ -694,21 +557,6 @@ describe("send504 executor against the node's statement code (real proofs)", () 
         expect(status50(r.view, r.built.op).state).toBe("included");
         expect(r.view.balance).toBe(1_000_000 - FEE50 - 100_000 - FEE50);
         expect(pending50(A)).toEqual([]);
-    }, 180_000);
-
-    it("records a fresh exit account when its withdrawal is found included later (review 2 #8)", async () => {
-        store.clear();
-        const node = lab();
-        await fund(node, alice, 1_000_000);
-        node.mode = "busy";
-        const exit = { domain, index: 6, number: 6, address: carolRid, amount: 100_000 };
-        await expect(one504({ chain: node.chain, keys: alice, kind: "unshield", extra: { exit }, ...fast,
-            build: w => prepareUnshield50(alice, w, w.notes, carolRid, 100_000) })).rejects.toMatchObject({ outcome: "unknown" });
-        expect(pending50(A)[0].exit).toEqual(exit);
-        expect(exits50(domain)).toEqual([]);
-        await node.include(node.posts.at(-1));
-        reconcile504(A, await scan50(node.chain, alice));
-        expect(exits50(domain)).toEqual([expect.objectContaining({ index: 6, address: carolRid, amount: 100_000, height: expect.any(Number) })]);
     }, 180_000);
 
     it("does not resubmit after the wallet locks during settlement (review 2 #10)", async () => {
@@ -747,6 +595,253 @@ describe("send504 executor against the node's statement code (real proofs)", () 
         for (const status of ["stale", "refreshing", "ready"])
             expect(anonSnapshot504({ ...base, status, stale: true })).toMatchObject({ status: "stale", view: null, balance: null });
     }, 60_000);
+
+    it("one writer per browser: a second tab gets no lock, and nothing runs without it (review 3 #1, #4)", async () => {
+        store.clear();
+        const node = lab();
+        // the second tab of the same browser profile: the manager refuses the lock while the first tab holds it
+        let second = null;
+        await browser.request("logos-anon504", { mode: "exclusive", ifAvailable: true }, l => { second = l; });
+        expect(second).toBe(null);
+        expect(await acquire504({ locks: undefined })).toEqual({ held: true });   // this tab keeps its lock
+        reset504();
+        expect(await acquire504({ locks: lockManager() })).toEqual({ held: true });
+        reset504();
+        expect(await acquire504({ locks: browser })).toMatchObject({ held: false, reason: OTHER_TAB504 });
+        await expect(run504({ chain: node.chain, keys: alice, plan: planFor(await scan50(node.chain, alice)), to: bob.address,
+            pay: node.pay, ...fast })).rejects.toMatchObject({ outcome: "not-sent", message: OTHER_TAB504 });
+        await expect(write504(async () => 1)).rejects.toThrow(OTHER_TAB504);
+        expect(node.posts.length).toBe(0);
+        reset504();
+        browser.held.clear();
+        expect(await acquire504({ locks: browser })).toEqual({ held: true });
+        // inside the tab every change runs in turn
+        const order = [];
+        await Promise.all([1, 2, 3].map(i => write504(async () => { order.push("start" + i); await new Promise(r => setTimeout(r, 5)); order.push("end" + i); })));
+        expect(order).toEqual(["start1", "end1", "start2", "end2", "start3", "end3"]);
+        await new Promise(r => setTimeout(r, 0));
+        expect(await write504(async () => 1, { wait: false })).toBe(1);
+    });
+
+    it("reserves one deposit once, also for a staggered second attempt (review 3 #1)", async () => {
+        const deposit = "lrbpq2_deposit_" + Date.now();
+        expect(await reserveDeposit504(A, deposit)).toBe(true);
+        expect(await reserveDeposit504(A, deposit)).toBe(false);
+        expect((await Promise.all([1, 2, 3].map(() => reserveDeposit504(A, deposit + "x")))).filter(Boolean).length).toBe(1);
+    });
+
+    it("never deletes on a conflict: another operation spending the part leaves the outcome unknown (review 3 #6)", async () => {
+        store.clear();
+        const node = lab();
+        const view = await fund(node, alice, 1_000_000);
+        const rival = await prepareUnshield50(alice, view, view.notes, carolRid, 100_000);
+        node.hook = async op => { if (op.pub_in === 0 && op.nf[0] === rival.op.nf[0] && op !== rival.op) { node.hook = null; await node.include(rival.op); } };
+        await expect(run504({ chain: node.chain, keys: alice, plan: planFor(view), to: bob.address, pay: node.pay, ...fast }))
+            .rejects.toMatchObject({ outcome: "unknown" });
+        expect((await scan50(node.chain, alice)).ops.has(rival.op.nf[0])).toBe(true);
+        expect((await scan50(node.chain, bob)).balance).toBe(0);
+        const [kept] = pending50(A);
+        expect(status50(await scan50(node.chain, alice), kept.op).state).toBe("unknown");
+        // past the window too: a spent nullifier that is not its own pair never expires and never counts as done
+        mark50(A, kept.op.nf[0], { lastSubmitAt: Date.now() - EXPIRY504 - 60_000 });
+        const r = await reconcile504(A, await scan50(node.chain, alice), { chain: node.chain });
+        expect(r).toEqual({ done: [], expired: [] });
+        expect(unresolved504(A).length).toBe(1);
+        expect(guard504(A)).toMatch(/дождитесь её включения/);
+    }, 180_000);
+
+    it("treats inconsistent leaf metadata as unknown, never as done or conflict (review 3 #6)", async () => {
+        store.clear();
+        const node = lab();
+        const view = await fund(node, alice, 1_000_000);
+        node.mode = "busy";
+        await one504({ chain: node.chain, keys: alice, kind: "unshield", ...fast, build: w => prepareUnshield50(alice, w, w.notes, carolRid, 100_000) })
+            .catch(() => {});
+        const op = node.posts.at(-1);
+        await node.include(op);
+        node.leaves.at(-1).j = 0;          // the node relabels the second leaf: the root still verifies
+        const v = await scan50(node.chain, alice);
+        expect(v.ops.has(op.nf[0])).toBe(false);
+        expect(status50(v, op).state).toBe("unknown");
+        expect(await reconcile504(A, v, { chain: node.chain })).toEqual({ done: [], expired: [] });
+        expect(pending50(A).length).toBe(1);
+        node.leaves.at(-1).j = 1;
+        expect((await reconcile504(A, await scan50(node.chain, alice), { chain: node.chain })).done.length).toBe(1);
+    }, 180_000);
+
+    it("keeps an unknown record when a later resubmission is refused; 'spent' on retry reconciles and pays nothing (review 3 #7, #2)", async () => {
+        store.clear();
+        const node = lab();
+        await fund(node, alice, 1_000_000);
+        node.mode = "busy";
+        await one504({ chain: node.chain, keys: alice, kind: "unshield", ...fast, build: w => prepareUnshield50(alice, w, w.notes, carolRid, 100_000) })
+            .catch(() => {});
+        const nf = pending50(A)[0].op.nf[0];
+        node.mode = "refuse";
+        expect(await retry504({ chain: node.chain, keys: alice, nf })).toMatchObject({ state: "rejected" });
+        expect(pending50(A).length).toBe(1);
+        // the earlier submission was included after all: the retry sees "spent", checks the chain and is done
+        await node.include(node.posts.at(-1));
+        node.mode = "ok";
+        expect(await retry504({ chain: node.chain, keys: alice, nf, settleOptions: { everyMs: 5 } })).toMatchObject({ state: "included" });
+        expect(pending50(A)).toEqual([]);
+        // a kept unfunded shield: the retry never pays
+        const shield = await prepareShield50(alice, await scan50(node.chain, alice), 200_000);
+        remember50(A, shield, { sent: true });
+        let paid = 0;
+        expect(await retry504({ chain: node.chain, keys: alice, nf: shield.op.nf[0], pay: () => paid++ })).toMatchObject({ state: "unpaid" });
+        expect(paid).toBe(0);
+    }, 180_000);
+
+    it("stops after the deposit reservation when the session changed, and before a retry submission (review 3 #9)", async () => {
+        store.clear();
+        const node = lab();
+        let live = true, paid = 0;
+        await expect(run504({ chain: node.chain, keys: alice, plan: planFor(await scan50(node.chain, alice)), to: bob.address,
+            pay: async () => { paid++; }, stillCurrent: () => live,
+            onProgress: p => { if (p.text.includes("переводим")) live = false; }, ...fast }))
+            .rejects.toMatchObject({ outcome: "not-sent", message: expect.stringMatching(/Сеанс изменился/) });
+        expect(paid).toBe(0);
+        expect(pending50(A)[0].dep).toEqual({ state: "reserved" });
+        const posts = node.posts.length;
+        await expect(retry504({ chain: node.chain, keys: alice, nf: pending50(A)[0].op.nf[0], stillCurrent: () => false }))
+            .rejects.toMatchObject({ outcome: "not-sent" });
+        expect(node.posts.length).toBe(posts);
+    }, 180_000);
+
+    it("never evicts a kept operation: the seventh is refused (review 3 #5)", async () => {
+        store.clear();
+        const node = lab();
+        const v = await scan50(node.chain, alice);
+        for (let i = 0; i < KEEP50; i++) remember50(A, await prepareShield50(alice, v, 100_000 + i), { sent: true });
+        const first = pending50(A)[0].op.nf[0];
+        await expect(prepareShield50(alice, v, 200_000).then(b => remember50(A, b))).rejects.toThrow(/уже 6 неподтверждённых/);
+        expect(pending50(A).length).toBe(KEEP50);
+        expect(pending50(A)[0].op.nf[0]).toBe(first);
+    }, 180_000);
+
+    it("never takes over a v50.3 record: it blocks every wallet of the browser, sender and recipient alike, until it expires (review 3 #3, #4)", async () => {
+        store.clear();
+        const node = lab();
+        const view = await fund(node, alice, 1_000_000);
+        const old = await prepareTransfer50(alice, view, view.notes, bob.address, 100_000);
+        remember50(domain, old);                     // v50.3 format: network only, no dispatch state
+        const B = scope504(bob);
+        expect(pending50(A)).toEqual([]);
+        expect(pending50(B)).toEqual([]);
+        expect(guard504(A)).toMatch(/прежней версией кошелька.*примерно до \d\d:\d\d/);
+        expect(guard504(B)).toMatch(/прежней версией кошелька/);
+        await expect(run504({ chain: node.chain, keys: alice, plan: planFor(view), to: bob.address, pay: node.pay, ...fast }))
+            .rejects.toMatchObject({ outcome: "not-sent", message: expect.stringMatching(/прежней версией/) });
+        // inside the window nothing changes; after it, both nullifiers unspent: archived, the block lifts
+        expect(await reconcile504(A, await scan50(node.chain, alice), { chain: node.chain })).toEqual({ done: [], expired: [] });
+        mark50(domain, old.op.nf[0], { at: Date.now() - EXPIRY504 - 1000 });
+        const r = await reconcile504(A, await scan50(node.chain, alice), { chain: node.chain });
+        expect(r.expired.length).toBe(1);
+        expect(pending50(domain)).toEqual([]);
+        expect(guard504(A)).toBe(null);
+        expect(archived50(domain)[0]).toMatchObject({ reason: "expired", kind: "transfer", legacy: true });
+    }, 180_000);
+
+    it("expires an own unknown operation only after the window and with both nullifiers unspent; a resubmission restarts the clock", async () => {
+        store.clear();
+        const node = lab();
+        await fund(node, alice, 1_000_000);
+        node.mode = "busy";
+        await one504({ chain: node.chain, keys: alice, kind: "unshield", ...fast, build: w => prepareUnshield50(alice, w, w.notes, carolRid, 100_000) })
+            .catch(() => {});
+        const [kept] = pending50(A);
+        expect(kept.lastSubmitAt).toBeGreaterThan(Date.now() - 60_000);
+        expect(expiresAt504(kept)).toBe(kept.lastSubmitAt + EXPIRY504);
+        const scanNow = () => scan50(node.chain, alice);
+        expect(await reconcile504(A, await scanNow(), { chain: node.chain })).toEqual({ done: [], expired: [] });
+        // past the window, but a resubmission (retry) restarts the clock: still kept
+        mark50(A, kept.op.nf[0], { lastSubmitAt: Date.now() - EXPIRY504 - 1000 });
+        await retry504({ chain: node.chain, keys: alice, nf: kept.op.nf[0], settleOptions: { everyMs: 5, timeoutMs: 50 } });
+        expect(pending50(A)[0].lastSubmitAt).toBeGreaterThan(Date.now() - 60_000);
+        expect((await reconcile504(A, await scanNow(), { chain: node.chain })).expired).toEqual([]);
+        // the automatic resubmission of settle50 restarts it too
+        let resubmits = 0;
+        const spy = vi.spyOn(Date, "now");
+        let t = Date.now();
+        spy.mockImplementation(() => (t += 70_000));
+        try {
+            await settle50(node.chain, kept, { everyMs: 1, timeoutMs: 300_000, onResubmit: () => resubmits++ }).catch(() => {});
+        } finally { spy.mockRestore(); }
+        expect(resubmits).toBeGreaterThan(0);
+        // past the window with both nullifiers unspent: "не отправлена (истекла)", archived, guard released
+        mark50(A, kept.op.nf[0], { lastSubmitAt: Date.now() - EXPIRY504 - 1000 });
+        const r = await reconcile504(A, await scanNow(), { chain: node.chain });
+        expect(r.expired.map(p => p.op.nf[0])).toEqual([kept.op.nf[0]]);
+        expect(pending50(A)).toEqual([]);
+        expect(guard504(A)).toBe(null);
+        expect(archived50(A)[0]).toMatchObject({ reason: "expired", kind: "unshield" });
+        // the job of the Send screen that waited for it ends as not sent
+        const job = { running: false, outcome: "unknown", of: 1, await: { step: 1, op: { nf: kept.op.nf, cm: kept.op.cm } } };
+        expect(settleJob504(job, await scanNow(), [kept.op.nf[0]])).toMatchObject({ outcome: "not-sent", error: expect.stringMatching(/истекла/) });
+    }, 180_000);
+
+    it("settles a job whose answer was lost when a later scan shows the operation; a blocked new payment keeps it (review 3 #11)", async () => {
+        store.clear();
+        const node = lab();
+        const view = await fund(node, alice, 1_000_000);
+        node.mode = "busy";
+        const plan = planFor(view);
+        let job = { running: true, of: 1, plan, heights: [], await: null };
+        const e = await run504({ chain: node.chain, keys: alice, plan, to: bob.address, pay: node.pay, ...fast,
+            onSent: ({ step, kind, op }) => { job = { ...job, await: { step, kind, op: { nf: op.nf, cm: op.cm } } }; } }).catch(x => x);
+        job = { ...job, running: false, outcome: e.outcome, error: e.message };
+        expect(job.outcome).toBe("unknown");
+        expect(terminal504(job)).toBe(false);
+        // the user tries again: blocked, nothing sent, the job stays
+        await expect(run504({ chain: node.chain, keys: alice, plan, to: bob.address, pay: node.pay, ...fast }))
+            .rejects.toMatchObject({ outcome: "not-sent", message: expect.stringMatching(/не заплатить дважды/) });
+        expect(settleJob504(job, await scan50(node.chain, alice))).toBe(job);
+        await node.include(node.posts.at(-1));
+        const later = await scan50(node.chain, alice);
+        expect(settleJob504(job, later)).toMatchObject({ outcome: "done", error: "", done: { late: true } });
+        expect((await reconcile504(A, later, { chain: node.chain })).done.length).toBe(1);
+        const mid = settleJob504({ ...job, of: 2, plan: { topUp: 310_000, shieldedFee: FEE50 } }, later);
+        expect(mid.error).toMatch(/^Пополнение выполнено \(блок \d+\): 0,309217 LGN на анонимном балансе\. Перевод не отправлен/);
+    }, 180_000);
+
+    it("binds the parts of the final step after the top-up and asks again when another part arrives during the delay (review 3 #8)", async () => {
+        store.clear();
+        const node = lab();
+        const plan = planFor(await scan50(node.chain, alice));
+        expect(plan.steps[0]).toEqual({ kind: "shield", value: 310_000 });
+        const arriving = await prepareShield50(alice, await scan50(node.chain, alice), 302_000);   // a 301 217 part
+        let appended = false;
+        await expect(run504({ chain: node.chain, keys: alice, plan, to: bob.address, pay: node.pay, delay: true, delayMs: () => 600,
+            onProgress: p => { if (!appended && p.text.includes("случайная задержка")) { appended = true; node.append(arriving.op); } }, ...fast }))
+            .rejects.toMatchObject({ outcome: "not-sent", message: expect.stringMatching(/^Пополнение выполнено.*другие его части.*Подтвердите перевод заново/) });
+        expect(appended).toBe(true);
+        expect((await scan50(node.chain, bob)).balance).toBe(0);
+    }, 180_000);
+
+    it("keeps exit records per wallet; migrates an old entry only when this wallet derives its address (review 3 #10)", async () => {
+        store.clear();
+        const node = lab();
+        const B = scope504(bob);
+        keepExit50({ domain: A, index: 1001, number: 1, address: "lrbpq2_alice_exit", amount: 5 });
+        keepExit50({ domain: B, index: 1001, number: 1, address: "lrbpq2_bob_exit", amount: 7 });
+        expect(exits50(A).map(e => e.address)).toEqual(["lrbpq2_alice_exit"]);
+        expect(exits50(B).map(e => e.address)).toEqual(["lrbpq2_bob_exit"]);
+        keepExit50({ domain, index: 1002, number: 2, address: "lrbpq2_old_alice", amount: 1 });
+        keepExit50({ domain, index: 1003, number: 3, address: "lrbpq2_old_other", amount: 1 });
+        migrateExits504(A, domain, i => i === 1002 ? "lrbpq2_old_alice" : "lrbpq2_something_else");
+        expect(exits50(A).map(e => e.address).sort()).toEqual(["lrbpq2_alice_exit", "lrbpq2_old_alice"]);
+        // a withdrawal to a fresh exit whose inclusion is only found later still reaches this wallet's list
+        await fund(node, alice, 1_000_000);
+        node.mode = "busy";
+        const exit = { domain: A, index: 1006, number: 6, address: carolRid, amount: 100_000 };
+        await expect(one504({ chain: node.chain, keys: alice, kind: "unshield", extra: { exit }, ...fast,
+            build: w => prepareUnshield50(alice, w, w.notes, carolRid, 100_000) })).rejects.toMatchObject({ outcome: "unknown" });
+        await node.include(node.posts.at(-1));
+        await reconcile504(A, await scan50(node.chain, alice), { chain: node.chain });
+        expect(exits50(A).find(e => e.index === 1006)).toMatchObject({ address: carolRid, height: expect.any(Number) });
+        expect(exits50(B).some(e => e.index === 1006)).toBe(false);
+    }, 180_000);
 
     it("reads a pool with another fee, shows it, and builds nothing for it", async () => {
         const node = lab(7830);

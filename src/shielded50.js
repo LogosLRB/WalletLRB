@@ -212,11 +212,21 @@ export async function scan50(chain, k, onProgress) {
     const spent = new Set(leaves.flatMap(l => l.nf));
     // v50.4: every included operation by its first nullifier (both nullifiers, both commitments, height), so that a
     // kept operation can be matched with what the chain actually included (status50), from the same full download.
-    const ops = new Map();
+    // Only the commitments are covered by the root: an operation counts only as a complete consistent pair (two
+    // adjacent leaves, positions 0 and 1, the same two nullifiers and the same height). Nullifiers of anything else
+    // are "suspect": status50 never draws a conclusion from them.
+    const groups = new Map();
     for (const l of leaves) {
-        const o = ops.get(l.nf[0]) ?? { nf: l.nf, cm: [null, null], height: l.height };
-        o.cm[l.j] = l.cm;
-        ops.set(l.nf[0], o);
+        const key = l.nf[0] + l.nf[1];
+        groups.set(key, [...(groups.get(key) ?? []), l]);
+    }
+    const ops = new Map(), suspect = new Set();
+    for (const g of groups.values()) {
+        const [a, b] = g;
+        const ok = g.length === 2 && a.j === 0 && b.j === 1 && b.index === a.index + 1 && a.height === b.height &&
+            a.nf[0] !== a.nf[1] && !ops.has(a.nf[0]);
+        if (ok) ops.set(a.nf[0], { nf: [a.nf[0], a.nf[1]], cm: [a.cm, b.cm], height: a.height });
+        else for (const l of g) { suspect.add(l.nf[0]); suspect.add(l.nf[1]); }
     }
     const notes = [];
     for (const l of leaves) {
@@ -227,7 +237,7 @@ export async function scan50(chain, k, onProgress) {
         notes.push({ index: l.index, value: n.value, rcm: n.rcm, memo: n.memo, rho: c.rho, nf: c.nf, cm: l.cm, height: l.height, spent: spent.has(c.nf) });
     }
     const balance = notes.filter(n => !n.spent).reduce((a, n) => a + n.value, 0);
-    return { root, count: st.count, leaves: cms, notes, balance, state: st, fee: fee50(st), ops, nullifiers: spent };
+    return { root, count: st.count, leaves: cms, notes, balance, state: st, fee: fee50(st), ops, nullifiers: spent, suspect };
 }
 
 // ── operations ──
@@ -317,12 +327,15 @@ export async function submit50(chain, built) {
  */
 export function status50(view, op) {
     const o = view?.ops?.get(op.nf[0]);
-    if (o && o.nf[1] === op.nf[1] && o.cm[0] === op.cm[0] && o.cm[1] === op.cm[1]) return { state: "included", height: o.height };
-    if (view?.nullifiers?.has(op.nf[0]) || view?.nullifiers?.has(op.nf[1])) return { state: "conflict" };
+    if (o && o.nf[1] === op.nf[1] && o.cm[0] === op.cm[0] && o.cm[1] === op.cm[1] &&
+        !view.suspect?.has(op.nf[0]) && !view.suspect?.has(op.nf[1])) return { state: "included", height: o.height };
+    // v50.4 (third review): a nullifier spent by anything else is never declared a conflict (the pairing comes from
+    // the node, not from the root): the outcome stays unknown and nothing is released.
+    if (view?.nullifiers?.has(op.nf[0]) || view?.nullifiers?.has(op.nf[1])) return { state: "unknown" };
     return { state: "absent" };
 }
 /** Wait until both nullifiers of the operation are published (re-submitting while queued). */
-export async function settle50(chain, built, { stillCurrent = () => true, timeoutMs = 20 * 60 * 1000, everyMs = 8000 } = {}) {
+export async function settle50(chain, built, { stillCurrent = () => true, timeoutMs = 20 * 60 * 1000, everyMs = 8000, onResubmit = () => {} } = {}) {
     const start = Date.now();
     // The caller has just submitted; repeat only if the operation is still unpublished 2 minutes later.
     let last = start;
@@ -334,6 +347,7 @@ export async function settle50(chain, built, { stillCurrent = () => true, timeou
             last = Date.now();
             // v50.4: the wallet may have been locked while the nullifier was being read.
             need(stillCurrent(), "Сеанс изменился.");
+            onResubmit();   // every submission restarts the expiry clock of the kept record
             await submit50(chain, built).catch(() => {});
         }
         await new Promise(r => setTimeout(r, everyMs));
@@ -346,14 +360,18 @@ const KEY = "logos-shielded50-pending";
 export function pending50(domain) {
     try { return (JSON.parse(localStorage.getItem(KEY) || "[]")).filter(p => p?.domain === domain && p?.op?.nf); } catch { return []; }
 }
+export const KEEP50 = 6;
 export function remember50(domain, built, extra = {}) {
     const list = pending50(domain).filter(p => p.op.nf[0] !== built.op.nf[0]);
+    // v50.4: kept operations are never evicted (they guard against paying twice): no new one when the device is full.
+    need(list.length < KEEP50, `На этом устройстве уже ${KEEP50} неподтверждённых анонимных операций. ` +
+        "Новые операции будут доступны, когда они подтвердятся или истекут.");
     list.push({ domain, op: built.op, deposit: built.deposit ?? null, kind: built.kind, at: Date.now(), v: 504, ...extra });
     // v50.4: records of other wallets and networks (other scopes) are kept as they are.
     let others = [];
     try { others = JSON.parse(localStorage.getItem(KEY) || "[]").filter(p => p?.domain !== domain); } catch { others = []; }
     // An operation is ~200 KB. Throws when the device cannot keep it: no value may move then.
-    localStorage.setItem(KEY, JSON.stringify([...others, ...list.slice(-6)]));
+    localStorage.setItem(KEY, JSON.stringify([...others, ...list]));
     need(pending50(domain).some(p => p.op.nf[0] === built.op.nf[0]), "Не удалось сохранить операцию на устройстве.");
 }
 /** v50.4: records what happened to a kept operation (sent: submitted to the node; depositTx: deposit payment dispatched). */
@@ -361,6 +379,19 @@ export function mark50(domain, nf, patch) {
     let all = [];
     try { all = JSON.parse(localStorage.getItem(KEY) || "[]"); } catch { all = []; }
     localStorage.setItem(KEY, JSON.stringify(all.map(p => p?.domain === domain && p?.op?.nf?.[0] === nf ? { ...p, ...patch } : p)));
+}
+/** v50.4: read-only copies of kept operations that expired (never included, never to be sent again). */
+const ARCHIVE = "logos-shielded504-archive";
+export function archived50(domain) {
+    try { return JSON.parse(localStorage.getItem(ARCHIVE) || "[]").filter(a => a?.domain === domain); } catch { return []; }
+}
+export function archive50(domain, p, reason) {
+    let all = [];
+    try { all = JSON.parse(localStorage.getItem(ARCHIVE) || "[]"); } catch { all = []; }
+    all.push({ domain, kind: p.kind, at: p.at, lastSubmitAt: p.lastSubmitAt ?? null, archivedAt: Date.now(), reason,
+        nf: p.op.nf, cm: p.op.cm, pub_in: p.op.pub_in, pub_out: p.op.pub_out, recipient: p.op.recipient ?? null,
+        deposit: p.deposit ?? null, dep: p.dep ?? null, legacy: !!p.legacy });
+    localStorage.setItem(ARCHIVE, JSON.stringify(all.slice(-24)));
 }
 export function forget50(domain, nf) {
     let all = [];

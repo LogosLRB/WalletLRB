@@ -182,7 +182,7 @@ export function Send({ single = null, initialRecipient = "" } = {}) {
     const [memo, setMemo] = useState("");
     const [delayOn, setDelayOn] = useState(false);
     const target = mainForm ? recipient504(recipient, app.chain?.paymentNetworkDomain) : null;
-    const anonReady = shielded504 && (anon.status === "ready" || anon.status === "refreshing") && !!anon.view;
+    const anonReady = shielded504 && (anon.status === "ready" || anon.status === "refreshing") && !!anon.view && anon.writer && !anon.guard;
     const anonymous = shielded504 && (target?.kind === "anonymous" || (target?.kind === "ordinary" && anonChoice));
     const amountMicro504 = anonymous ? parseLgnInput(amountLgn) : null;
     const amount504 = amountMicro504 != null && amountMicro504 > 0n && amountMicro504 <= BigInt(MAX50) ? Number(amountMicro504) : null;
@@ -198,6 +198,10 @@ export function Send({ single = null, initialRecipient = "" } = {}) {
         : [])] : [];
     const anonMax = anonReady ? anonymousMax504(anon.view.notes, anon.fee ?? 0) : 0;
     const job = shielded504 ? anon.job : null;
+    // A payment whose result was unknown and that a later scan found included: the form is cleared (v50.4).
+    useEffect(() => {
+        if (job?.done?.late && mounted.current) { setAmountLgn(""); setMemo(""); setRecipient(""); setAnonChoice(false); }
+    }, [job?.done?.late]);
     // The open balance changes only when a public deposit (top-up) was sent: read it again then, once per job, right
     // after the top-up step (before the random delay of the anonymous step). After a fully anonymous payment, or at
     // the completion of the anonymous step, no account request is made (it would link the payment to the address).
@@ -212,11 +216,13 @@ export function Send({ single = null, initialRecipient = "" } = {}) {
         setErr(null);
         clearJob504();
         if (!app.chain || !app.session || !app.head || !fromRid) { setErr("Дождитесь получения параметров сети."); return; }
+        if (anon.guard) { setErr(anon.guard); return; }
+        if (anon.view && !anon.writer) { setErr(anon.writerReason || "Анонимные операции открыты в другой вкладке."); return; }
         const blocked = anonymousCheck504({ target, fromRid, amount: amount504, memoBytes: memoBytes504(memo), plan,
             contactSelected: !!contact, contactError: contact && ![target?.address, target?.raw, recipient.trim()].includes(contact.address)
                 ? "Адрес отличается от полного адреса сохранённого контакта." : null,
-            unresolved: anon.unresolved ?? 0 });
-        if (blocked && (anon.unresolved || contact)) { setErr(blocked); return; }
+            unresolved: 0 });
+        if (blocked && contact) { setErr(blocked); return; }
         if (!anonReady) {
             setErr(anon.status === "nowasm" ? "Браузер отключил WebAssembly: анонимные переводы недоступны."
                 : anon.status === "error" || anon.status === "stale" ? "Анонимный баланс не проверен: " + anon.error + " Нажмите «Обновить счёт»."
@@ -684,7 +690,9 @@ export function Send({ single = null, initialRecipient = "" } = {}) {
             </label>`}
 
             ${anonymous && html`<div class="send-summary" data-testid="anon-summary">
-                ${!anonReady && html`<p role="status" data-testid="anon-not-ready">${anon.unresolved ? anonymousCheck504({ unresolved: anon.unresolved })
+                ${anon.notice && html`<p role="status" data-testid="anon-notice">${anon.notice}</p>`}
+                ${!anonReady && html`<p role="status" data-testid="anon-not-ready">${anon.guard ? anon.guard
+                    : anon.view && !anon.writer ? anon.writerReason || "Анонимные операции открыты в другой вкладке."
                     : anon.status === "stale" ? "Анонимный баланс не удалось обновить: " + anon.error + " Нажмите «Обновить счёт»."
                     : anon.status === "off" ? "Анонимные переводы в этой сети не включены."
                     : anon.status === "nowasm" ? "Анонимные переводы недоступны: браузер отключил WebAssembly."
@@ -728,7 +736,7 @@ export function Send({ single = null, initialRecipient = "" } = {}) {
                 ? `Готово. ${job.plan?.steps?.[0]?.kind === "merge" ? "Объединение частей баланса" : "Пополнение"} — в блоке ${job.done.heights[0]}, перевод — в блоке ${job.done.heights.at(-1)}.`
                 : `Готово. Перевод в блоке ${job.done.heights[0]}.`}</p>`}
             ${job.error && html`<${Notice} kind="error">${job.error}<//>`}
-            ${!job.running && html`<${Button} kind="secondary" onClick=${clearJob504}>Скрыть<//>`}
+            ${!job.running && job.outcome !== "unknown" && html`<${Button} kind="secondary" onClick=${() => clearJob504()}>Скрыть<//>`}
         <//>`}
         ${testnet21 && ticket?.domain && html`<p class="muted small">Перед отправкой кошелёк проверил обе подписи отправителя · Ed25519 и ML-DSA-65.</p>`}
         ${ordinaryD && html`<${WalletUpdate} />`}
