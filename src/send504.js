@@ -146,7 +146,7 @@ export function feeParts504(plan, fmt = lgn) {
  * - transfer from the anonymous balance: nothing public about amount, sender or recipient.
  */
 export function privacy504(plan, { state, height, notes, recipient, mainAddress, delay = false } = {}) {
-    if (!plan?.ok) return { line: null, details: [], linkable: false };
+    if (!plan?.ok) return { line: null, visible: null, details: [], linkable: false };
     const details = [];
     const topUp = plan.steps.find(s => s.kind === "shield");
     if (topUp) {
@@ -169,13 +169,12 @@ export function privacy504(plan, { state, height, notes, recipient, mainAddress,
                 "но при выводе из пула сопоставить вход и выход проще, пока участников мало.");
     }
     const linkable = !!topUp && !delay;
-    const line = plan.final === "unshield"
-        ? "Сумма и получатель будут видны всем, ваш адрес — нет." + (topUp ? (delay
-            ? " Перевод уйдёт через 1–15 минут после пополнения." : " Пополнение прямо перед переводом можно связать с вами по времени.") : "")
-        : topUp ? (delay ? "Пополнение видно всем; перевод уйдёт через 1–15 минут после него."
-            : "Пополнение видно всем: перевод сразу после него можно связать с вами по времени.")
-        : null;
-    return { line, details, linkable };
+    // What the payment shows publicly (one sentence), and one short line only when something can link it to you.
+    const visible = plan.final === "unshield" ? "Сумма и получатель будут видны всем, ваш адрес — нет."
+        : "Сумма, отправитель и получатель не будут видны в блокчейне.";
+    const line = !topUp ? null : delay ? "Пополнение видно всем; перевод уйдёт через 1–15 минут после него."
+        : "Пополнение видно всем: перевод сразу после него можно связать с вами по времени.";
+    return { line, visible, details, linkable };
 }
 
 /** Plain sentence about what a payment to this kind of recipient shows publicly. */

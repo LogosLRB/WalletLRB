@@ -184,7 +184,8 @@ describe("send504 privacy lines", () => {
     const base = { ordinaryFee: FEE, shieldedFee: FEE, openBalance: 10_000_000 };
     it("says nothing extra for an anonymous transfer from the anonymous balance in a large pool", () => {
         const p = plan504({ ...base, final: "transfer", amount: 500_000, notes: [note(2_000_000)] });
-        expect(privacy504(p, { state: big })).toEqual({ line: null, details: [], linkable: false });
+        expect(privacy504(p, { state: big })).toEqual({ line: null, details: [], linkable: false,
+            visible: "Сумма, отправитель и получатель не будут видны в блокчейне." });
     });
     it("mentions a small pool only under 'подробнее', with correct plurals", () => {
         const p = plan504({ ...base, final: "transfer", amount: 500_000, notes: [note(2_000_000)] });
@@ -209,7 +210,12 @@ describe("send504 privacy lines", () => {
     it("says plainly that a withdrawal shows amount and recipient, with the v50.3 checks under 'подробнее'", () => {
         const p = plan504({ ...base, final: "unshield", amount: 123_457, notes: [note(500_000, { height: 995 })] });
         const r = privacy504(p, { state: big, height: 1000, notes: [note(500_000, { height: 995 })], recipient: "lrbpq2_x", mainAddress: "lrbpq2_me" });
-        expect(r.line).toBe("Сумма и получатель будут видны всем, ваш адрес — нет.");
+        // the form already says it in the recipient line: one sentence for the dialog, no extra warning line
+        expect(r.line).toBe(null);
+        expect(r.visible).toBe("Сумма и получатель будут видны всем, ваш адрес — нет.");
+        const withTopUp = privacy504(plan504({ ...base, final: "unshield", amount: 200_000, notes: [] }), { state: big });
+        expect(withTopUp).toMatchObject({ linkable: true, visible: "Сумма и получатель будут видны всем, ваш адрес — нет.",
+            line: "Пополнение видно всем: перевод сразу после него можно связать с вами по времени." });
         const text = r.details.join(" ");
         expect(text).toMatch(/необычная/);
         expect(text).toMatch(/5 блоков назад/);

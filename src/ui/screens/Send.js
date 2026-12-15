@@ -229,7 +229,7 @@ export function Send({ single = null, initialRecipient = "" } = {}) {
             { label: "Останется на анонимном балансе", value: formatLgn(plan.anonymousAfter) },
             { label: "Когда", value: delayOn ? "в случайный момент через 1–15 минут" : "сразу" },
         ];
-        const note = html`<p>${visibility504(target.kind, true)}</p>
+        const note = html`<p>${privacy.visible}</p>
             ${privacy.line && html`<p data-testid="confirm-privacy">${privacy.line}</p>`}
             ${privacyDetails.length > 0 && html`<details><summary>Что может связать перевод с вами: подробнее</summary>${listOf504(privacyDetails)}</details>`}
             <details><summary>Из чего складывается комиссия</summary>${listOf504(feeParts504(plan, formatLgn))}</details>`;
