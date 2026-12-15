@@ -5,7 +5,7 @@
 import { isCommittedPaymentRid, committedAddressPrefix } from "./tx.js";
 import { readStealthRid } from "./once44.js";
 import { PREFIX50, MAX50, fee50, parseAddress50, selectNotes50 } from "./shielded50.js";
-import { isRound50, plural50, shieldWarnings50, exitWarnings50, MIN_OPS50 } from "./privacy50.js";
+import { DISCLOSURE50, poolDisclosure50, isRound50, plural50, shieldWarnings50, exitWarnings50, MIN_OPS50 } from "./privacy50.js";
 
 export const OPS504 = ["операция", "операции", "операций"];
 
@@ -202,20 +202,18 @@ export function feeParts504(plan, fmt = lgn) {
 
 /**
  * What an anonymous payment may reveal: one short line (or null) and the full list for "подробнее".
- * - top-up: the deposit is public and the payment follows it in time;
- * - unshield: amount and recipient are public (exitWarnings50: pool size, round amount, whole part, age);
- * - transfer from the anonymous balance: nothing public about amount, sender or recipient.
+ * - top-up: the public deposit identifies the funding address, even when the next operation is delayed;
+ * - unshield: the amount and recipient are public;
+ * - transfer: the amount and addresses are hidden in the transfer itself, not at the boundaries.
  */
 export function privacy504(plan, { state, height, notes, recipient, mainAddress, delay = false } = {}) {
     if (!plan?.ok) return { line: null, visible: null, details: [], linkable: false };
     const details = [];
     const topUp = plan.steps.find(s => s.kind === "shield");
     if (topUp) {
-        details.push("Пополнение анонимного баланса видно всем: с какого адреса и сколько. " +
-            (delay ? "Перевод уйдёт в случайный момент через 1–15 минут после пополнения, это затрудняет сопоставление по времени."
-                : "Если перевод уйдёт сразу после пополнения, наблюдатель может догадаться, что его отправили вы."));
+        details.push("Время пополнения и следующей операции видно в блокчейне. По ним можно предположить связь между операциями.");
         for (const w of shieldWarnings50({ state, amount: topUp.value })) if (!details.includes(w)) details.push(w);
-        details.push("Безопаснее пополнять анонимный баланс заранее (экран «Анонимный баланс»), а отправлять позже.");
+        details.push("Даже если пополнить баланс заранее, связь пополнения с открытым адресом сохранится.");
     }
     if (plan.final === "unshield") {
         // The recipient is someone else's ordinary address: the line above already says it is public, so the
@@ -232,23 +230,47 @@ export function privacy504(plan, { state, height, notes, recipient, mainAddress,
             details.push(`В анонимном пуле пока ${ops} ${plural50(ops, OPS504)}. Сумма и получатель перевода всё равно не видны, ` +
                 "но при выводе из пула сопоставить вход и выход проще, пока участников мало.");
     }
-    const linkable = !!topUp && !delay;
-    // What the payment shows publicly (one sentence), and one short line only when something can link it to you.
-    const visible = plan.final === "unshield" ? "Сумма и получатель будут видны всем, ваш адрес — нет."
-        : "Сумма, отправитель и получатель не будут видны в блокчейне.";
-    const line = !topUp ? null : delay ? "Пополнение видно всем; перевод уйдёт через 1–15 минут после него."
-        : "Пополнение видно всем: перевод сразу после него можно связать с вами по времени.";
+    // linkable refers to the public top-up, not to an inferred link to the subsequent payment.
+    const linkable = !!topUp;
+    const visible = poolDisclosure50(plan.final);
+    const line = !topUp ? null : poolDisclosure50("shield") + (delay
+        ? " Задержка на 1–15 минут не скрывает эту связь."
+        : " Следующую операцию можно сопоставить с пополнением по времени.");
     return { line, visible, details, linkable };
 }
 
 /** Plain sentence about what a payment to this kind of recipient shows publicly. */
 export function visibility504(kind, anonymous) {
-    if (kind === "anonymous") return "Анонимный адрес: сумма, отправитель и получатель не будут видны в блокчейне.";
-    if (kind === "stealth") return "Разовый стелс-RID: сумма и адреса будут видны в блоке.";
-    if (kind === "ordinary") return anonymous
-        ? "Анонимно на обычный адрес: ваш адрес не будет виден, сумма и получатель — будут."
-        : "Обычный перевод: сумма и оба адреса будут видны всем.";
+    if (kind === "anonymous") return DISCLOSURE50.transfer;
+    if (kind === "stealth") return DISCLOSURE50.stealth + " Для нового платежа нужен новый RID.";
+    if (kind === "ordinary") return anonymous ? DISCLOSURE50.unshield : DISCLOSURE50.ordinary;
     return "Вставьте адрес получателя: обычный (lrbpq2_…), анонимный (lrbz50.…) или разовый стелс-RID (lrbs1_…).";
 }
 
 export { fee50 };
+
+// A pool-only instruction cannot acquire a public debit when the balance changes.
+// A public instruction is scoped to the precise quote displayed to the user.
+// No approval is persisted or reused after restart.
+export function confirmedFunding504({ plan, approvedPublicDebit = 0, pay }) {
+    const refuse = () => { throw Object.assign(new Error(
+        "Публичное пополнение не подтверждено для этой суммы. Проверьте баланс и комиссию заново."
+    ), { outcome: "not-sent" }); };
+    if (!plan?.ok || !Array.isArray(plan.steps) || !Number.isSafeInteger(approvedPublicDebit)
+        || approvedPublicDebit < 0 || approvedPublicDebit !== plan.fromOpen) refuse();
+    const { topUp, fromOpen, fee } = plan;
+    if (approvedPublicDebit === 0) {
+        if (topUp !== 0 || fee?.ordinary !== 0 || plan.steps.some(s => s.kind === "shield") || pay != null) refuse();
+        return null;
+    }
+    if (!Number.isSafeInteger(topUp) || topUp <= 0 || !Number.isSafeInteger(fee?.ordinary) || fee.ordinary < 0 ||
+        fromOpen !== topUp + fee.ordinary || plan.steps.length !== 2 || plan.steps[0]?.kind !== "shield" ||
+        plan.steps[0].value !== topUp || plan.steps[1]?.kind !== plan.final ||
+        !["transfer","unshield"].includes(plan.final) || typeof pay !== "function") refuse();
+    let used = false;
+    return (deposit, due, context) => {
+        if (used || typeof due !== "bigint" || due <= 0n || due > BigInt(topUp)) refuse();
+        used = true;
+        return pay(deposit, due, context);
+    };
+}

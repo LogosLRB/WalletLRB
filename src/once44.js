@@ -25,9 +25,40 @@ export function readStealthRid(text, domain) {
     return { address, raw };
 }
 
-// One reservation per sending wallet, browser profile and one-time destination.
-// No address, wallet ID, amount or transaction ID is stored. The reservation
-// precedes dispatch and survives an ambiguous network response.
+// Keep legacy per-wallet reservations and add a common one for this browser.
+// A non-exportable WebCrypto key keeps the local index independent of the
+// sender's wallet. Neither the address nor a wallet identifier is stored.
+// The key and both reservation records live in the existing IndexedDB store.
+const profileKey = "profile-v2";
+async function profileTag44(db, domain, address) {
+    const subtle = globalThis.crypto.subtle;
+    // Generate outside the transaction. Concurrent first uses select the same
+    // stored key via serialized read/write transactions across tabs.
+    const candidate = await subtle.generateKey({name:"HMAC",hash:"SHA-256",length:256}, false, ["sign"]);
+    const key = await new Promise((resolve, reject) => {
+        const tx = db.transaction("sent", "readwrite", {durability:"strict"});
+        const store = tx.objectStore("sent");
+        let selected;
+        tx.oncomplete = () => resolve(selected);
+        tx.onabort = () => reject(tx.error);
+        const q = store.get(profileKey);
+        q.onsuccess = () => {
+            try {
+                selected = q.result;
+                if (selected === undefined) {
+                    selected = candidate;
+                    store.add(selected,profileKey);
+                }
+            } catch { tx.abort(); }
+        };
+    });
+    if (key?.extractable !== false || key.type !== "secret" || key.algorithm?.name !== "HMAC" ||
+        key.algorithm?.hash?.name !== "SHA-256" || key.algorithm?.length !== 256)
+        throw Error("Не удалось проверить локальную историю разовых адресов.");
+    const tag = await subtle.sign("HMAC",key,encode("LOGOS/once44/profile/v2\0"+domain+"\0"+address));
+    return "used-v2:" + bytesToHex(new Uint8Array(tag));
+}
+
 export async function reserveSend44(root, domain, address) {
     if (!validDomain(domain) || !isCommittedPaymentRid(address) ||
         !(root?.ed25519Seed instanceof Uint8Array) || root.ed25519Seed.length !== 32)
@@ -44,10 +75,11 @@ export async function reserveSend44(root, domain, address) {
         let blocked = false;
         open.onupgradeneeded = () => open.result.createObjectStore("sent");
         open.onerror = open.onblocked = () => { blocked = true; reject(failure()); };
-        open.onsuccess = () => {
+        open.onsuccess = async () => {
             const db = open.result;
             if (blocked) { db.close(); return; }
             try {
+                const profileTag = await profileTag44(db, domain, address);
                 const tx = db.transaction("sent", "readwrite", {durability: "strict"});
                 tx.oncomplete = () => { db.close(); resolve(); };
                 tx.onabort = () => {
@@ -56,7 +88,11 @@ export async function reserveSend44(root, domain, address) {
                         ? Error("Для этого стелс-RID уже была попытка отправки. Проверьте историю. Для нового платежа нужен новый RID.")
                         : failure());
                 };
-                tx.objectStore("sent").add(1, key);
+                const store = tx.objectStore("sent");
+                try {
+                    store.add(1, key);
+                    store.add(1, profileTag);
+                } catch { tx.abort(); }
             } catch { db.close(); reject(failure()); }
         };
     });

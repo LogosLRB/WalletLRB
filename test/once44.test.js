@@ -57,3 +57,13 @@ it("preserves both signature checks for ordinary and one-time payments, even whe
         expect(()=>signPinnedPayment({...head,chain_id:chain.slice(0,-1)+"b"},domain,sender,f,domain)).toThrow();
     }
 });
+it("shares the one-time reservation between local senders but keeps networks separate",async () => {
+    const otherSender=secretsFromMnemonic(generateMnemonic());
+    const dest=address27(receiver,domain,41);
+    const jobs=await Promise.allSettled([sender,otherSender].map(s=>reserveSend44(s,domain,dest)));
+    expect(jobs.filter(j=>j.status==="fulfilled")).toHaveLength(1);
+    expect(jobs.find(j=>j.status==="rejected").reason.message).toMatch(/попытка отправки/);
+    await expect(reserveSend44(otherSender,domain,dest)).rejects.toThrow("попытка отправки");
+    await reserveSend44(otherSender,other,dest);
+    await reserveSend44(otherSender,domain,address27(receiver,domain,42));
+});

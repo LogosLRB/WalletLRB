@@ -14,7 +14,7 @@ import {
 } from "../src/store504.js";
 import { isRound50, MIN_OPS50 } from "../src/privacy50.js";
 import {
-    recipient504, roundUp504, plan504, ordinaryPlan504, feeLine504, feeParts504, operations504, privacy504,
+    confirmedFunding504, recipient504, roundUp504, plan504, ordinaryPlan504, feeLine504, feeParts504, operations504, privacy504,
     visibility504, anonymousMax504, lgn, anonymousCheck504, refreshAfterJob504, same504, changed504,
 } from "../src/send504.js";
 import {
@@ -23,7 +23,7 @@ import {
     pending504, scan504, legacy504, owner504, outstanding504, OUTSTANDING504, conflict504, markConflict504, resubmitLegacy504,
     legacyShieldMine504,
 } from "../src/anon504_run.js";
-import { exits50, keepExit50, recoverExits50, EXIT_CAP50, RECOVERY_GAP50, exitWarnings50 } from "../src/privacy50.js";
+import { poolDisclosure50, exits50, keepExit50, recoverExits50, EXIT_CAP50, RECOVERY_GAP50, exitWarnings50 } from "../src/privacy50.js";
 import { acquire504, reset504, write504, OTHER_TAB504 } from "../src/anon504_lock.js";
 
 const domain = "ab".repeat(32);
@@ -92,10 +92,10 @@ describe("send504 recipient detection", () => {
         expect(recipient504("hello", domain)).toMatchObject({ kind: "invalid", error: expect.stringMatching(/lrbz50\./) });
     });
     it("describes what each kind shows publicly", () => {
-        expect(visibility504("anonymous", true)).toMatch(/не будут видны/);
-        expect(visibility504("ordinary", false)).toMatch(/оба адреса будут видны/);
-        expect(visibility504("ordinary", true)).toMatch(/ваш адрес не будет виден, сумма и получатель — будут/);
-        expect(visibility504("stealth", false)).toMatch(/видны в блоке/);
+        expect(visibility504("anonymous", true)).toMatch(/Внутри пула сумма и адреса сторон скрыты.*Время и комиссия видны.*не гарантируется/);
+        expect(visibility504("ordinary", false)).toMatch(/Сумма, оба адреса и время видны в блоке/);
+        expect(visibility504("ordinary", true)).toMatch(/При выводе сумма и адрес получателя видны всем.*сопоставить/);
+        expect(visibility504("stealth", false)).toMatch(/Публичный перевод.*оба адреса и время видны в блоке.*Один RID всегда ведёт на один адрес/);
         expect(visibility504("empty", false)).toMatch(/lrbpq2_.*lrbz50.*lrbs1_/);
     });
 });
@@ -215,10 +215,16 @@ describe("send504 anonymous plans", () => {
 describe("send504 privacy lines", () => {
     const big = { ops: MIN_OPS50 + 1, fee: FEE };
     const base = { ordinaryFee: FEE, shieldedFee: FEE, openBalance: 10_000_000 };
-    it("says nothing extra for an anonymous transfer from the anonymous balance in a large pool", () => {
+    it("discloses public funding even during a standalone deposit and warns on fresh exits", () => {
+        expect(poolDisclosure50("shield")).toMatch(/напрямую связать.*открытым адресом.*суммой пополнения.*Ed25519 и ML-DSA-65/);
+        expect(poolDisclosure50("unshield")).toMatch(/сумма и адрес получателя видны всем/);
+        expect(poolDisclosure50("transfer")).not.toMatch(/Ed25519/);
+        expect(poolDisclosure50("merge")).toBeNull();
+    });
+    it("limits the privacy claim to the transfer itself even in a large pool", () => {
         const p = plan504({ ...base, final: "transfer", amount: 500_000, notes: [note(2_000_000)] });
         expect(privacy504(p, { state: big })).toEqual({ line: null, details: [], linkable: false,
-            visible: "Сумма, отправитель и получатель не будут видны в блокчейне." });
+            visible: "Внутри пула сумма и адреса сторон скрыты. Время и комиссия видны. Полная анонимность не гарантируется." });
     });
     it("mentions a small pool only under 'подробнее', with correct plurals", () => {
         const p = plan504({ ...base, final: "transfer", amount: 500_000, notes: [note(2_000_000)] });
@@ -226,15 +232,16 @@ describe("send504 privacy lines", () => {
         expect(r.line).toBe(null);
         expect(r.details.join(" ")).toMatch(/пока 3 операции\./);
     });
-    it("flags a top-up followed by the transfer as linkable by time and offers the delay", () => {
+    it("distinguishes direct funding disclosure from timing correlation even with delay", () => {
         const p = plan504({ ...base, final: "transfer", amount: 500_000, notes: [] });
         const now = privacy504(p, { state: big });
         expect(now.linkable).toBe(true);
-        expect(now.line).toBe("Пополнение видно всем: перевод сразу после него можно связать с вами по времени.");
+        expect(now.line).toMatch(/Пополнение видно всем.*напрямую связать.*открытым адресом.*суммой пополнения.*по времени/);
         expect(now.details.join(" ")).toMatch(/заранее/);
         const later = privacy504(p, { state: big, delay: true });
-        expect(later.linkable).toBe(false);
-        expect(later.line).toMatch(/1–15 минут/);
+        expect(later.linkable).toBe(true);
+        expect(later.line).toMatch(/напрямую связать.*1–15 минут не скрывает эту связь/);
+        expect(later.line.startsWith(poolDisclosure50("shield"))).toBe(true);
         // the round top-up of 0,51 LGN raises no amount warning; an exact one does
         expect(now.details.join(" ")).not.toMatch(/Сумма пополнения/);
         const exact = plan504({ ...base, openBalance: 501_566 + FEE, final: "transfer", amount: 500_000, notes: [] });
@@ -245,10 +252,11 @@ describe("send504 privacy lines", () => {
         const r = privacy504(p, { state: big, height: 1000, notes: [note(500_000, { height: 995 })], recipient: "lrbpq2_x", mainAddress: "lrbpq2_me" });
         // the form already says it in the recipient line: one sentence for the dialog, no extra warning line
         expect(r.line).toBe(null);
-        expect(r.visible).toBe("Сумма и получатель будут видны всем, ваш адрес — нет.");
+        expect(r.visible).toBe("При выводе сумма и адрес получателя видны всем. Вход и выход можно сопоставить по сумме и времени.");
         const withTopUp = privacy504(plan504({ ...base, final: "unshield", amount: 200_000, notes: [] }), { state: big });
-        expect(withTopUp).toMatchObject({ linkable: true, visible: "Сумма и получатель будут видны всем, ваш адрес — нет.",
-            line: "Пополнение видно всем: перевод сразу после него можно связать с вами по времени." });
+        expect(withTopUp).toMatchObject({ linkable: true, visible: r.visible,
+            line: expect.stringMatching(/напрямую связать.*открытым адресом.*по времени/) });
+        expect(withTopUp.visible).not.toMatch(/ваш адрес.*нет/);
         const text = r.details.join(" ");
         expect(text).toMatch(/необычная/);
         expect(text).toMatch(/5 блоков назад/);
@@ -335,6 +343,7 @@ function lab(fee = FEE50) {
         return v;
     };
     const chain = {
+        paymentNetworkDomain: domain,
         async shieldedState() {
             const { root } = await call50(5, { leaves: leaves.map(l => l.cm) });
             return { enabled: true, count: leaves.length, root, fee, ops: Math.floor(leaves.length / 2) };
@@ -410,6 +419,62 @@ describe("send504 executor against the node's statement code (real proofs)", () 
         const r = root("carol");
         carolRid = committedPaymentRid(ed25519.getPublicKey(r.ed25519Seed), r.mlDsaPk);
     });
+
+    it("binds one explicit deposit, then makes the next transfer exclusively from the pool", async () => {
+        await wipe();
+        const node = lab();
+        const view = await scan504(node.chain, alice);
+        const plan = planFor(view);
+        expect(() => confirmedFunding504({ plan, pay: node.pay })).toThrow();
+        expect(node.posts).toHaveLength(0);
+        const pay = confirmedFunding504({ plan, pay: node.pay, approvedPublicDebit: plan.fromOpen });
+        const first = await run504({ chain: node.chain, keys: alice, plan, to: bob.address, pay, ...fast });
+        expect(first.heights).toHaveLength(2);
+        expect(node.paid).toHaveLength(1);
+        expect((await scan504(node.chain, bob)).balance).toBe(300_000);
+        await wipe();
+        const secondPlan = planFor(await scan504(node.chain, bob), { amount: 50_000 });
+        expect(secondPlan.fromOpen).toBe(0);
+        const poolOnly = confirmedFunding504({plan:secondPlan});
+        expect(poolOnly).toBeNull();
+        const second = await run504({chain:node.chain,keys:bob,plan:secondPlan,to:alice.address,pay:poolOnly,...fast});
+        expect(second.heights).toHaveLength(1);
+        expect(node.paid).toHaveLength(1);
+        expect(node.posts.map(op=>BigInt(op.pub_in))).toEqual([BigInt(plan.topUp),0n,0n]);
+        const finalA=(await scan504(node.chain,alice)).balance;
+        const finalB=(await scan504(node.chain,bob)).balance;
+        expect(finalA).toBe(first.view.balance+50_000);
+        expect(finalB).toBe(250_000-FEE50);
+        expect(finalA+finalB+3*FEE50).toBe(plan.topUp);
+    },180_000);
+
+    it("refuses a change of chain after proof construction without posting or debiting", async () => {
+        await wipe();
+        const node = lab();
+        const plan = planFor(await scan504(node.chain,alice));
+        const id="logos-lrb21-test-"+"aa".repeat(16);
+        const url="https://synthetic.invalid/api";
+        const original=node.chain.head;
+        let reads=0;
+        node.chain.baseUrl=url;
+        node.chain.head=async()=>({...await original(),chain_id:++reads===1?id:id.slice(0,-1)+"b",
+            testnet:true,synthetic_only:true,threshold:3,signed_blocks:10,operations:["hybrid_payment"]});
+        vi.stubEnv("VITE_LOGOS_TESTNET21","1");
+        vi.stubEnv("VITE_BOUND_PAYMENT_CHAIN_ID",id);
+        vi.stubEnv("VITE_BOUND_PAYMENT_DOMAIN",domain);
+        vi.stubEnv("VITE_BOUND_PAYMENT_RPC_URL",url);
+        try {
+            const debit = vi.fn(node.pay);
+            const pay=confirmedFunding504({plan,approvedPublicDebit:plan.fromOpen,pay:debit});
+            await expect(run504({chain:node.chain,keys:alice,plan,to:bob.address,pay,...fast}))
+                .rejects.toMatchObject({outcome:"not-sent",message:expect.stringMatching(/Сеть операции/)});
+            expect(reads).toBe(2);
+            expect(node.posts).toHaveLength(0);
+            expect(debit).not.toHaveBeenCalled();
+            expect(node.deposits.size).toBe(0);
+            expect(pending504(A)).toHaveLength(0);
+        } finally { vi.unstubAllEnvs(); }
+    },180_000);
 
     it("tops up and transfers with one plan; the random delay comes before the transfer is built", async () => {
         await wipe();

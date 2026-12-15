@@ -3,8 +3,8 @@ import { signMailboxAction } from "./auth.js";
 // ──────────────────────────────────────────────────────────────────────
 // Wraps the LOGOS Messenger server (`api_strict.py`) endpoints:
 //   POST /drop_frame   — submit one sealed message
-//   POST /poll_batch   — fetch waiting messages
-//   POST /ack          — acknowledge received messages
+//   POST /v2/poll      — signed request for waiting messages
+//   POST /v2/ack       — acknowledge the signed list of references
 //
 // The default client challenge is 20 bits.
 
@@ -90,7 +90,7 @@ function fromB64(s) {
 
 // CRIT-METADATA FIX: pad EVERY request body to FIXED_REQUEST_BYTES so a
 // TLS-terminator (CF / FR-proxy / MITM) cannot tell `/drop_frame` from
-// `/poll_batch` from `/ack` from `/identity/lookup` by request size alone.
+// `/v2/poll` from `/v2/ack` from `/identity/lookup` by request size alone.
 // Server ignores unknown `_p` field (pydantic Extra=ignore default).
 async function postJson(path, body, endpoint = getEndpoint()) {
     const r = await fetch(endpoint + path, {
@@ -142,11 +142,17 @@ export async function dropFrame(recipientRid, payloadBytes, opts = {}) {
 /**
  * Poll mailbox for incoming frames.
  *
- * @param {Uint8Array} myRid    — own RID (raw 32 bytes)
+ * @param {object} secrets — unlocked hybrid mailbox identity
  * @returns {Array<{id, payload, token, epoch, cover}>}
  */
 export async function pollBatch(secrets, endpoint = getEndpoint()) {
     const r = await postJson("/v2/poll", signMailboxAction(secrets,"poll",endpoint), endpoint);
+    // One authenticated, non-destructive response on a successful empty
+    // fixed-slot poll. No timer, no fake message, no empty ACK, no retry loop.
+    if (r.slots === "fixed4-v1" && Array.isArray(r.frames) && r.frames.length === 0) {
+        const idle = await postJson("/v2/pad", signMailboxAction(secrets,"pad",endpoint), endpoint);
+        if (idle?.ok !== true || idle?.acknowledged !== 0) throw Error("Mailbox idle receipt refused");
+    }
     const frames = (r.frames ?? []).map((f) => ({
         id: f.id,
         epoch: f.epoch,
@@ -160,7 +166,7 @@ export async function pollBatch(secrets, endpoint = getEndpoint()) {
 /**
  * Acknowledge received frames.
  *
- * @param {Uint8Array} myRid     — own RID
+ * @param {object} secrets — unlocked hybrid mailbox identity
  * @param {Array<{id, epoch, token}>} acks
  */
 export async function ackFrames(secrets, acks, endpoint = getEndpoint()) {

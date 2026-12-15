@@ -1,6 +1,6 @@
 import { asU64 } from "../../uint.js";
 // Testnet D resolves recipient-issued lrbs1_ locally. Both paths use lrbpq2_.
-import { useEffect, useRef, useState } from "preact/hooks";
+import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 
 import { html } from "../htm.js";
 import { getAppState, setAppState, useAppState } from "../state.js";
@@ -28,14 +28,14 @@ import {
 import { WalletUpdate } from "../WalletUpdate.js";
 import { confirmAction } from "../verify.js";
 import { checkedRecipient, paymentAddress, paymentAddressCode } from "../../payment_recipient.js";
-import { useAnon504, runAnon504, clearJob504, loadAnon504 } from "../anon504.js";
+import { useAnon504, anonSnapshot504, runAnon504, clearJob504, loadAnon504 } from "../anon504.js";
 import {
     recipient504, plan504, privacy504, feeLine504, feeParts504, visibility504, anonymousMax504, operations504,
     anonymousCheck504, refreshAfterJob504,
 } from "../../send504.js";
 import { buildable50, MAX50 } from "../../shielded50.js";
 import { OUTSTANDING504, terminal504 } from "../../anon504_run.js";
-import { plural50 } from "../../privacy50.js";
+import { plural50, PUBLIC_KEYS50 } from "../../privacy50.js";
 import { Connection504 } from "../Connection504.js";
 
 const listOf504 = items => html`<ul>${items.map((t, i) => html`<li key=${i}>${t}</li>`)}</ul>`;
@@ -182,10 +182,12 @@ export function Send({ single = null, initialRecipient = "" } = {}) {
     const [anonChoice, setAnonChoice] = useState(false);
     const [memo, setMemo] = useState("");
     const [delayOn, setDelayOn] = useState(false);
-    const [ackOutstanding, setAckOutstanding] = useState(false);
+    const [pendingAck, setAckOutstanding] = useState(null);
+    const [publicGrant, setPublicGrant] = useState(null);
     const target = mainForm ? recipient504(recipient, app.chain?.paymentNetworkDomain) : null;
     const anonReady = shielded504 && (anon.status === "ready" || anon.status === "refreshing") && !!anon.view && anon.writer && !anon.guard;
     const anonymous = shielded504 && (target?.kind === "anonymous" || (target?.kind === "ordinary" && anonChoice));
+    const anonAction = target?.kind === "ordinary" ? "Вывести на открытый адрес" : "Перевести внутри пула";
     const amountMicro504 = anonymous ? parseLgnInput(amountLgn) : null;
     const amount504 = amountMicro504 != null && amountMicro504 > 0n && amountMicro504 <= BigInt(MAX50) ? Number(amountMicro504) : null;
     const buildIssue = anonymous && anonReady ? buildable50(anon.view) : null;
@@ -193,6 +195,33 @@ export function Send({ single = null, initialRecipient = "" } = {}) {
         final: target.kind === "anonymous" ? "transfer" : "unshield", amount: amount504, notes: anon.view.notes,
         openBalance: balanceMicro != null ? Number(balanceMicro) : null, ordinaryFee: Number(networkFee), shieldedFee: anon.fee,
     }) : null;
+    // A changed draft always gets a fresh identity, including A → B → A.
+    // Only the pure plan is serialized. No keys or wallet state are persisted.
+    const poolTransfer = anonymous && target.kind === "anonymous";
+    const requiresGrant = poolTransfer && plan?.ok && plan.topUp > 0;
+    const network = app.chain?.paymentNetworkDomain, chainId = app.head?.chain_id;
+    const scope = useMemo(() => ({}), [
+        app.session, app.chain, network, chainId, owner, fromRid,
+        recipient, contactAddress, amountLgn, memo, delayOn, anon.address, anon.status, anon.outstanding,
+        anonReady, buildIssue, JSON.stringify(plan),
+    ]);
+    const ackOutstanding = pendingAck === scope;
+    const granted = requiresGrant && publicGrant?.scope === scope;
+    const approval = !poolTransfer || anon.status !== "ready" || !plan?.ok || buildIssue ? null
+        : requiresGrant ? (granted ? publicGrant : null) : scope;
+    const latestApproval = useRef(null);
+    latestApproval.current = approval;
+    const stillApproved = () => {
+        if (!poolTransfer) return true;
+        if (!mounted.current || !approval || latestApproval.current !== approval) return false;
+        const current = getAppState();
+        if (current.session !== app.session || current.session?.locked || current.chain !== app.chain ||
+            current.chain?.paymentNetworkDomain !== network || current.head?.chain_id !== chainId) return false;
+        const now = anonSnapshot504();
+        return now.status === "ready" && !!now.view && now.writer && !now.guard &&
+            now.address === anon.address && now.fee === anon.fee && now.outstanding === anon.outstanding &&
+            JSON.stringify(plan504({ ...plan.inputs, notes: now.view.notes, shieldedFee: now.fee })) === JSON.stringify(plan);
+    };
     const privacy = plan?.ok ? privacy504(plan, { state: anon.view.state, height: app.head?.finalized, notes: anon.view.notes,
         recipient: target.address, mainAddress: fromRid, delay: delayOn }) : null;
     const privacyDetails = privacy ? [...privacy.details, ...(anon.conn?.pq === false
@@ -213,7 +242,7 @@ export function Send({ single = null, initialRecipient = "" } = {}) {
         setHybridBalance(null); setAppState({ head: null }); reload(i => i + 1);
     }, [job?.id, job?.running, job?.depositSent, job?.topUpDone]);
 
-    async function submitAnonymous() {
+    async function submitAnonymous(approvedPublicDebit = 0) {
         if (active.current || job?.running) return;
         setErr(null);
         clearJob504();
@@ -238,6 +267,10 @@ export function Send({ single = null, initialRecipient = "" } = {}) {
         }
         if (buildIssue) { setErr(buildIssue); return; }
         if (blocked) { setErr(blocked); return; }
+        if (!stillApproved() || approvedPublicDebit !== plan.fromOpen) {
+            setErr("Источник средств изменился. Проверьте сумму списания заново."); return;
+        }
+        const approvedNetwork = app.chain.paymentNetworkDomain;
         const ops = operations504(plan);
         const fields = [
             { label: "Получатель", value: target.kind === "anonymous" ? shortAnon504(target.address) : target.address, mono: true },
@@ -257,13 +290,21 @@ export function Send({ single = null, initialRecipient = "" } = {}) {
             ${privacyDetails.length > 0 && html`<details><summary>Что может связать перевод с вами: подробнее</summary>${listOf504(privacyDetails)}</details>`}
             <details><summary>Из чего складывается комиссия</summary>${listOf504(feeParts504(plan, formatLgn))}</details>`;
         const ok = await confirmAction({
-            kind: target.kind === "anonymous" ? "Анонимный перевод" : "Анонимный перевод на обычный адрес",
+            kind: target.kind === "anonymous" ? "Перевод внутри пула" : "Вывод на открытый адрес",
             fields, note, noteKind: privacy.line || privacyDetails.length ? "warn" : "info",
-            confirmLabel: "Отправить анонимно", cancelLabel: "Отмена",
+            confirmLabel: plan.topUp
+                ? (target.kind === "anonymous" ? "Пополнить публично и перевести" : "Пополнить публично и вывести")
+                : anonAction, cancelLabel: "Отмена",
         });
+        const approvalValid = stillApproved();
+        if (poolTransfer && mounted.current) { setPublicGrant(null); setAckOutstanding(null); }
         if (!ok) return;
+        if (!approvalValid) {
+            if (mounted.current) setErr("Условия перевода изменились. Проверьте сумму и источник средств заново.");
+            return;
+        }
         const session = app.session, chain = app.chain;
-        if (getAppState().session !== session || getAppState().chain !== chain || session.locked) {
+        if (getAppState().session !== session || getAppState().chain !== chain || session.locked || chain.paymentNetworkDomain !== approvedNetwork) {
             setErr("Кошелёк или подключение изменились. Подтвердите перевод заново.");
             return;
         }
@@ -271,15 +312,16 @@ export function Send({ single = null, initialRecipient = "" } = {}) {
         setBusy(true);
         try {
             await runAnon504({
-                plan, to: target.address, memo: target.kind === "anonymous" ? memo : "", delay: delayOn,
+                plan, approvedPublicDebit, to: target.address, memo: target.kind === "anonymous" ? memo : "", delay: delayOn,
                 ackOutstanding: !!(plan.topUp && anon.outstanding > 0 && ackOutstanding),
-                pay: (deposit, value, { onDispatch }) => sendCommittedValue(chain, session.secrets, {
-                    confirmedDomain: chain.paymentNetworkDomain, from: fromRid, to: deposit, amount: value, fee: networkFee,
+                // Do not hand a public payment callback to a plan approved as pool-only.
+                pay: !plan.topUp ? null : (deposit, value, { onDispatch }) => sendCommittedValue(chain, session.secrets, {
+                    confirmedDomain: approvedNetwork, from: fromRid, to: deposit, amount: value, fee: networkFee,
                     stillCurrent: () => getAppState().session === session && getAppState().chain === chain && !session.locked,
                     onDispatch,
                 }),
             });
-            if (mounted.current) { setAmountLgn(""); setMemo(""); setRecipient(""); setAnonChoice(false); setAckOutstanding(false); }
+            if (mounted.current) { setAmountLgn(""); setMemo(""); setRecipient(""); setAnonChoice(false); setAckOutstanding(null); }
         } catch (e) {
             if (mounted.current) setErr(e?.message ?? String(e));
         } finally {
@@ -310,7 +352,7 @@ export function Send({ single = null, initialRecipient = "" } = {}) {
     }
 
     function clearForm() {
-        setMemo(""); setAnonChoice(false); setDelayOn(false); setAckOutstanding(false);
+        setMemo(""); setAnonChoice(false); setDelayOn(false); setAckOutstanding(null); setPublicGrant(null);
         setRecipient(initialRecipient);
         setContactAddress("");
         setAmountLgn("");
@@ -388,10 +430,10 @@ export function Send({ single = null, initialRecipient = "" } = {}) {
                 requireFunds(fresh.balance, amount, feeMicro);
             }
             const ok = await confirmAction({
-                kind: oneRid ? "Перевод на разовый RID" : "Подтвердите перевод",
+                kind: oneRid ? "Публичный перевод по стелс-RID" : "Подтвердите перевод",
                 fields: [
                     ...(oneRid ? [{ label: "Стелс-RID", value: oneRid.raw, mono: true }] : []),
-                    { label: oneRid ? "Разовый адрес в блоке" : "Получатель", value: recipientTrim, mono: true },
+                    { label: oneRid ? "Адрес в блоке" : "Получатель", value: recipientTrim, mono: true },
                     ...(!oneRid ? [{ label: "Контакт", value: checked.contact?.label ?? "Адрес без проверенного контакта" }] : []),
                     { label: "Код сверки адреса", value: checked.code, mono: true },
                     { label: "Сумма", value: formatLgn(amount) },
@@ -400,10 +442,11 @@ export function Send({ single = null, initialRecipient = "" } = {}) {
                     { label: "Отправитель", value: fromRid, mono: true },
                     ...(committed ? [{ label: "Домен подписи", value: account.domain, mono: true }] : []),
                 ],
-                note: once ? "В блоке будут видны оба адреса, сумма и время. Сверьте полный адрес. Узел получит запрос баланса отправителя." :
-                    "Сверьте полный адрес с получателем. В блоке будут видны оба адреса, сумма и время.",
+                note: committed ? visibility504(oneRid ? "stealth" : "ordinary", false) + " " + PUBLIC_KEYS50 +
+                    " Сверьте полный адрес с получателем." + (once ? " Узел получит запрос баланса отправителя." : "")
+                    : "Сверьте полный адрес с получателем. В блоке будут видны оба адреса, сумма и время.",
                 noteKind: "warn",
-                confirmLabel: "Подтвердить и отправить",
+                confirmLabel: oneRid ? "Отправить публично по стелс-RID" : "Подтвердить и отправить",
                 cancelLabel: "Отмена",
             });
             if (!ok) return;
@@ -634,10 +677,9 @@ export function Send({ single = null, initialRecipient = "" } = {}) {
                     onChange=${() => { setAnonChoice(false); setErr(null); }} /> Обычный перевод</label>
                 <label class="radio"><input type="radio" name="send-mode" value="anonymous" checked=${anonChoice}
                     disabled=${busy || anon.status === "off" || anon.status === "nowasm"}
-                    onChange=${() => { setAnonChoice(true); setErr(null); }} /> Отправить анонимно</label>
+                    onChange=${() => { setAnonChoice(true); setErr(null); }} /> Вывести из пула на открытый адрес</label>
             </div>`}
-            ${shielded504 && target.kind === "stealth" && !ticket && html`<p class="muted small">Для анонимного перевода попросите у получателя
-                его анонимный адрес lrbz50. — он постоянный, новый для каждого платежа не нужен.</p>`}
+            ${shielded504 && target.kind === "stealth" && !ticket && html`<p class="muted small">Для перевода внутри пула попросите у получателя адрес lrbz50.…</p>`}
             ${!once && !contact && paymentAddress(recipient) && html`<details class="payment-contact">
                 <summary>Сохранить контакт</summary>
                 <${Field} label="Имя нового платёжного контакта" value=${contactLabel}
@@ -708,9 +750,15 @@ export function Send({ single = null, initialRecipient = "" } = {}) {
                 ${buildIssue && html`<${Notice} kind="warn">${buildIssue}<//>`}
                 ${plan && !plan.ok && html`<p class="field-err" data-testid="anon-plan-error">${plan.message}</p>`}
                 ${plan?.ok && html`
-                    ${plan.topUp > 0 && html`<p data-testid="anon-topup">Анонимного баланса не хватает: сначала пополним его на
-                        ${" " + formatLgn(plan.topUp)} с открытого баланса, затем отправим. Одно подтверждение.</p>`}
-                    <p data-testid="anon-fee">${feeLine504(plan, formatLgn)} · Всего спишется: ${[
+                    ${plan.topUp > 0 && html`<p data-testid="anon-topup">Доступные средства в пуле не покрывают этот перевод с комиссией.
+                        ${requiresGrant ? "По умолчанию перевод остановлен. Уменьшите сумму или разрешите публичное пополнение." :
+                        "Можно отдельно подтвердить публичное пополнение."}</p>`}
+                    ${requiresGrant && html`<label class="toggle-row"><input type="checkbox" data-testid="anon-public-optin"
+                        checked=${granted} disabled=${busy || anon.status !== "ready" || !!buildIssue}
+                        onChange=${e => { setPublicGrant(e.target.checked ? {scope} : null); setAckOutstanding(null); setErr(null); }} />
+                        <span>Только для этого перевода разрешаю публичное пополнение на ${formatLgn(plan.topUp)}.
+                        С открытого баланса с комиссией спишется ${formatLgn(plan.fromOpen)}. Адрес и сумма пополнения будут видны всем.</span></label>`}
+                    <p data-testid="anon-fee">${feeLine504(plan, formatLgn)} · ${requiresGrant && !granted ? "При разрешении пополнения спишется" : "Всего спишется"}: ${[
                         plan.fromOpen ? formatLgn(plan.fromOpen) + " с открытого баланса" : null,
                         plan.fromAnonymous ? formatLgn(plan.fromAnonymous) + " с анонимного" : null].filter(Boolean).join(", ")}</p>
                     <details><summary>Из чего складывается комиссия</summary>${listOf504(feeParts504(plan, formatLgn))}</details>
@@ -718,11 +766,11 @@ export function Send({ single = null, initialRecipient = "" } = {}) {
                     ${privacyDetails.length > 0 && html`<details data-testid="anon-privacy-details">
                         <summary>Что может связать перевод с вами: подробнее</summary>${listOf504(privacyDetails)}</details>`}`}
                 ${plan?.ok && plan.topUp > 0 && anon.outstanding > 0 && html`<label class="toggle-row"><input type="checkbox"
-                    data-testid="anon-ack-outstanding" checked=${ackOutstanding} disabled=${busy} onChange=${e => setAckOutstanding(e.target.checked)} />
+                    data-testid="anon-ack-outstanding" checked=${ackOutstanding} disabled=${busy || (requiresGrant && !granted)} onChange=${e => setAckOutstanding(e.target.checked ? scope : null)} />
                     <span>Предыдущее пополнение оплачено, но ещё не зачислено. Понимаю: новое пополнение спишет средства ещё раз.</span></label>`}
                 <label class="toggle-row"><input type="checkbox" data-testid="anon-delay" checked=${delayOn} disabled=${busy}
                     onChange=${e => setDelayOn(e.target.checked)} />
-                    <span>Отправить в случайный момент через 1–15 минут: так перевод труднее связать с вами по времени.
+                    <span>Отправить через 1–15 минут в случайный момент. Задержка не скрывает пополнение и вывод.
                         Не закрывайте вкладку до отправки.</span></label>
                 <${Connection504} conn=${anon.conn} />
             </div>`}
@@ -730,9 +778,13 @@ export function Send({ single = null, initialRecipient = "" } = {}) {
             ${err ? html`<${Notice} kind="error">${err}<//>` : null}
 
             <div class="btn-stack">
-                <${Button} kind="primary" busy=${busy} disabled=${!fromRid || waiting || !!(ticket && once) || (anonymous && !!job?.running)}
-                    onClick=${anonymous ? submitAnonymous : submitTx}>
-                    ${anonymous ? "Отправить анонимно" : "Отправить"}
+                <${Button} kind="primary" busy=${busy} disabled=${!fromRid || waiting || !!(ticket && once) || (anonymous && !!job?.running)
+                    || (poolTransfer && !approval)}
+                    onClick=${!anonymous ? submitTx : plan?.ok && plan.topUp > 0 && (!poolTransfer || granted)
+                        ? () => submitAnonymous(plan.fromOpen) : () => submitAnonymous()}>
+                    ${!anonymous ? "Отправить" : plan?.ok && plan.topUp > 0 && (!poolTransfer || granted)
+                        ? (target.kind === "anonymous" ? "Пополнить публично и перевести" : "Пополнить публично и вывести")
+                        : anonAction}
                 <//>
                 <${Button} kind="secondary" disabled=${busy || !!(ticket && once) || (waiting && !(reported?.ticket === ticket && reported.exhausted))} onClick=${clearForm}>
                     Очистить
@@ -740,7 +792,7 @@ export function Send({ single = null, initialRecipient = "" } = {}) {
             </div>
         <//>
 
-        ${job && html`<${Card} title="Анонимный перевод" kind=${job.done ? "success" : undefined}>
+        ${job && html`<${Card} title=${job.plan?.final === "unshield" ? "Вывод на открытый адрес" : "Перевод внутри пула"} kind=${job.done ? "success" : undefined}>
             ${job.running && html`<p role="status" data-testid="send-progress">${job.text}</p>
                 <progress class="send-progress" max=${job.of} value=${Math.max(0, job.step - 0.5)}></progress>`}
             ${job.done && html`<p role="status" data-testid="send-done">${job.done.heights.length > 1

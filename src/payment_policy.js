@@ -140,3 +140,22 @@ export function paymentFailure(error, once) {
     }
     return { check: null, message: "Перевод отклонён. Проверьте историю переводов и обновите счёт." };
 }
+
+// Use the same release profile as ordinary payments. In particular a matching
+// domain alone is insufficient if an archived operation is resumed on another chain.
+export function poolProfileMatches(chain, head, domain) {
+    if (typeof domain !== "string" || !/^[0-9a-f]{64}$/.test(domain) ||
+        chain?.paymentNetworkDomain !== domain || head?.payment_network_domain !== domain) return false;
+    if (import.meta.env?.VITE_LOGOS_TESTNET21 !== "1") return true;
+    const url = import.meta.env.VITE_BOUND_PAYMENT_RPC_URL;
+    return typeof url === "string" && url.length > 0 && chain.baseUrl === url &&
+        head.committed_payment_addresses === true && matchesRelease(head, domain);
+}
+
+export async function confirmPoolRoute(chain, domain) {
+    if (import.meta.env?.VITE_LOGOS_TESTNET21 !== "1") return;
+    if (domain !== import.meta.env.VITE_BOUND_PAYMENT_DOMAIN ||
+        chain?.baseUrl !== import.meta.env.VITE_BOUND_PAYMENT_RPC_URL ||
+        chain?.paymentNetworkDomain !== domain || !poolProfileMatches(chain, await chain.head(), domain))
+        throw new Error("Сеть операции не подтверждена. Обновите данные Testnet.");
+}

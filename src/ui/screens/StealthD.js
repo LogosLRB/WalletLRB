@@ -4,7 +4,7 @@ import { html } from "../htm.js";
 import { Button, Card, CopyPill, Notice, formatLgn } from "../components.js";
 import { getAppState, setAppState, useAppState } from "../state.js";
 import { liveHead37, localStealth37 } from "../../local_stealth37.js";
-import { stealthRid } from "../../once44.js";
+import { receiverRid } from "../receiverRid.js";
 import { lastIssued27, address27, dispose27, reserve27, invite27, inviteCode27, seal27, open27, scan27, recentWindow45, matchReceipt28 } from "../../stealth27.js";
 import { inspectRounds49, roundMessage49 } from "../../roundView49.js";
 import { Send } from "./Send.js";
@@ -109,19 +109,23 @@ export function StealthD() {
         const after = integer(cursor, 0);
         if (quick && question) throw Error("Завершите или очистите обмен в дополнительных настройках.");
         const code = question ? inviteCode27(question, domain) : null;
-        setTicket(null); setResponse("");
         const i = await reserve27(session.secrets, domain, after);
         if (!valid()) return;
         showRecent(null); setCursor(String(i)); setCounter(i);
         const address = address27(session.secrets, domain, i);
         const result = code ? await seal27(session.secrets, domain, i, question) : "";
         if (valid()) {
-            setIndex(String(i)); setTicket({ index:i, address, code, quick });
+            const delivery = quick ? receiverRid(address, domain) : null;
+            setIndex(String(i)); setTicket({ index:i, address, code, quick, delivery });
             setResponse(result); setQuestion("");
         }
     };
     const issue = run(() => issueAddress(false));
     const quickIssue = run(() => issueAddress(true));
+    const copyRid = run(async () => {
+        await ticket.delivery.copy();
+        if (valid()) setTicket(current => current === ticket ? { ...ticket, delivery:null } : current);
+    });
     const restore = run(() => {
         const i = integer(index);
         setTicket({ index:i, address:address27(session.secrets,domain,i) });
@@ -260,18 +264,23 @@ export function StealthD() {
     return html`<div class="screen">
         <${Card} title="Стелс-RID">
             <p>Получатель создаёт один RID на каждый перевод. Отправитель вставляет его в обычную форму, указывает сумму и подтверждает.</p>
-            <p>В блоке видны отправитель, разовый адрес, сумма и время. Разовый счёт имеет отдельный баланс.</p>
+            <p>В блокчейне публичны адреса отправителя и получателя, сумма и время. Один RID всегда ведёт на один адрес.
+                Повторные поступления на него можно связать. Разовый счёт имеет отдельный баланс.</p>
             ${counter === null && html`<p role="status">Проверяем нумерацию на этом устройстве…</p>`}
             ${counter === -1 && html`<${Notice} kind="error">Хранилище недоступно. Новый адрес не создан.<//>`}
             ${counter === 0 && !cursor && html`
                 <p>На этом устройстве нет истории выдачи. Если уже получали разовый адрес, укажите последний номер в дополнительных настройках. Выдавайте адреса только на одном устройстве.</p>
                 <${Button} disabled=${busy} kind="secondary" onClick=${() => setCursor("0")}>Впервые на этом кошельке<//>`}
             ${counter !== null && counter >= 0 && cursor && html`
-                <${Button} disabled=${busy || !!question} onClick=${quickIssue}>Создать стелс-RID<//>`}
+                <${Button} disabled=${busy || !!question} onClick=${quickIssue}>${ticket?.quick ? "Создать новый стелс-RID" : "Создать стелс-RID"}<//>`}
             ${ticket?.quick && html`
-                <code class="rid-full" data-once="rid">${stealthRid(ticket.address,domain)}</code>
-                <${CopyPill} key=${ticket.index} text=${stealthRid(ticket.address,domain)} label="Скопировать стелс-RID" />
-                <p>Сохраните номер ${ticket.index} для восстановления. Передайте только RID по доверенному каналу. Сверяйте его целиком.</p>
+                ${ticket.delivery ? html`
+                    <code class="rid-full" data-once="rid">${ticket.delivery.rid}</code>
+                    <button type="button" class="copy-pill" disabled=${busy} onClick=${copyRid}>Скопировать стелс-RID</button>
+                    <p>Передайте только RID одному отправителю по доверенному каналу. Сверяйте его целиком.</p>`
+                : html`<p role="status" data-once="copied">Стелс-RID № ${ticket.index} скопирован. Отправьте его только одному человеку.
+                    Для следующего перевода создайте и скопируйте новый RID. Старый остаётся в буфере обмена до замены.</p>`}
+                <p>Сохраните номер ${ticket.index} для восстановления.</p>
                 <details><summary>Разовый адрес в блоке</summary><code class="rid-full">${ticket.address}</code></details>
                 <p>При открытии счёта узел увидит запрос баланса этого адреса.</p>
                 <${Button} disabled=${busy} kind="secondary" onClick=${openAccount}>Открыть разовый счёт<//>`}

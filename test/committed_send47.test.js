@@ -3,7 +3,7 @@ import { expect, it, vi, afterEach } from "vitest";
 import { generateMnemonic, secretsFromMnemonic } from "../src/derive.js";
 import { committedPaymentRid, ridFromEd25519Pub } from "../src/tx.js";
 import { address27 } from "../src/stealth27.js";
-import { stealthRid } from "../src/once44.js";
+import { stealthRid, readStealthRid } from "../src/once44.js";
 import { checkSignedPayment } from "../src/payment_policy.js";
 import { computeTxId } from "../src/canonical.js";
 import { sendStealthValue, sendCommittedValue } from "../src/stealth_send.js";
@@ -27,6 +27,14 @@ function rpc() {
         submitTxFull:vi.fn(async body => ({ ok:true, txid:computeTxId({ ...body, pq_public_key:sender.mlDsaPk }) })),
         registryGet:vi.fn(), submitTx:vi.fn() };
 }
+it("keeps a RID bound to one public address while two recipient-issued indices are distinct", () => {
+    const first = params(11).recipient_rid, second = params(12).recipient_rid;
+    const main = committedPaymentRid(receiver.ed25519Pub, receiver.mlDsaPk);
+    expect(params(11).recipient_rid).toBe(first);
+    expect(readStealthRid(first, domain)?.address).toBe(address(11));
+    expect(readStealthRid(second, domain)?.address).toBe(address(12));
+    expect(new Set([main, address(11), address(12)]).size).toBe(3);
+});
 it("sends a recipient-issued RID from the funded committed account with both verified signatures", async () => {
     const chain = rpc(), options = params(1);
     const result = await sendStealthValue(chain, sender, options);
@@ -72,4 +80,13 @@ it("waits until the dispatch is saved before sending; a failed save sends nothin
     await expect(sendCommittedValue(chain, sender, { from, to:address(7), amount:120, confirmedDomain:domain,
         onDispatch: async () => { throw new Error("quota"); } })).rejects.toThrow("quota");
     expect(chain.submitTxFull).toHaveBeenCalledTimes(1);
+});
+it("retains a one-time destination across senders even after an unknown transport outcome", async () => {
+    const chain=rpc(), opts=params(930);
+    chain.submitTxFull.mockRejectedValueOnce(Error("no receipt"));
+    await expect(sendStealthValue(chain,sender,opts)).rejects.toThrow("no receipt");
+    const another=secretsFromMnemonic(generateMnemonic());
+    await expect(sendStealthValue(chain,another,opts)).rejects.toThrow("попытка отправки");
+    expect(chain.submitTxFull).toHaveBeenCalledTimes(1);
+    for(const [rid] of chain.balance.mock.calls)expect(rid).not.toBe(address(930));
 });

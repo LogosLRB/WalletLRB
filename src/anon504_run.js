@@ -31,7 +31,7 @@ import {
     observeLegacy504, markLegacy504, KEEP504,
 } from "./store504.js";
 import { randomDelay50, wait50, keepExit50, relabelExits50, exits50 } from "./privacy50.js";
-import { paymentOutcomeUnknown, paymentReceipt } from "./payment_policy.js";
+import { paymentOutcomeUnknown, paymentReceipt, poolProfileMatches, confirmPoolRoute } from "./payment_policy.js";
 import { asU64 } from "./uint.js";
 import { lgn, plan504, same504, changed504, OUT504 } from "./send504.js";
 import { writer504, OTHER_TAB504 } from "./anon504_lock.js";
@@ -145,6 +145,8 @@ export const OUTSTANDING504 = "Предыдущее пополнение опл�
 export async function scan504(chain, keys, onProgress, head = null) {
     const headAt = head ? (head.readAt ?? Date.now()) : Date.now();
     const h = head ?? await chain.head();
+    if (!poolProfileMatches(chain, h, keys?.domain))
+        throw notSent("Узел не подтвердил сеть кошелька. Обновите данные.");
     const view = await scan50(chain, keys, onProgress);
     return Object.assign(view, { headAt, finalized: Number.isSafeInteger(h?.finalized) ? h.finalized : null });
 }
@@ -395,6 +397,8 @@ export async function one504({ chain, keys, kind, build, check = null, pay = nul
         say(WORDS[kind][0]);
         built = await build(view);
         live();
+        await confirmPoolRoute(chain, keys.domain);
+        live();
         await remember504(scope, built, extra);
     } catch (e) {
         throw e?.outcome ? e : notSent(e?.message ?? "Операция не подготовлена.");
@@ -473,6 +477,9 @@ export async function retry504({ chain, keys, nf, stillCurrent = () => true, set
     const rec = ops504(scope).find(p => p.op.nf[0] === nf);
     if (!rec) return { state: "gone", message: "Эта операция уже обработана." };
     if (!stillCurrent()) throw notSent("Сеанс изменился. Ничего не отправлено.");
+    // A prior dispatch may still settle. A refused retry must leave it in storage.
+    await confirmPoolRoute(chain, keys.domain);
+    if (!stillCurrent()) throw notSent("Сеанс изменился. Ничего не отправлено.");
     await mark504(scope, nf, { sent: true, lastSubmitAt: Date.now() });
     let answer;
     try { answer = await submit50(chain, rec); }
@@ -527,6 +534,9 @@ export async function resubmitLegacy504({ chain, keys, hash, stillCurrent = () =
     if (rec.kind !== "shield") throw notSent("Повторно отправить можно только пополнение. Ничего не отправлено.");
     if (!await legacyShieldMine504(keys, rec))
         throw notSent("Это пополнение не принадлежит этому кошельку или повреждено: повторная отправка недоступна. Ничего не отправлено.");
+    if (!stillCurrent()) throw notSent("Сеанс изменился. Ничего не отправлено.");
+    // A prior dispatch may still settle. A refused retry must leave it in storage.
+    await confirmPoolRoute(chain, keys.domain);
     if (!stillCurrent()) throw notSent("Сеанс изменился. Ничего не отправлено.");
     await markLegacy504(hash, { lastSubmitAt: Date.now() });
     let answer;

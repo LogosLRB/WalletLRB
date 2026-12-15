@@ -1,3 +1,4 @@
+import { confirmPoolRoute } from "./payment_policy.js";
 // LRB50 candidate, Testnet D only, synthetic value. Shielded notes ("скрытые платежи").
 // Proofs: Plonky3 uni-stark with hiding FRI (zero knowledge), Poseidon2/KoalaBear, 128 bits proven
 // soundness; the prover is the node's own statement code compiled to WebAssembly (no imports).
@@ -90,6 +91,10 @@ export async function call50(f, obj) {
     catch (e) { inst50 = null; throw new Error("Модуль доказательств остановлен: " + (e?.message ?? e)); }
     const out = JSON.parse(new TextDecoder().decode(new Uint8Array(w.memory.buffer, w.out_ptr(), w.out_len()).slice()));
     w.release(p, input.length);
+    if (code !== 0 && out?.error === "amount_out_of_range") {
+        throw Object.assign(new RangeError("Сумма выходит за допустимые границы. Операция не отправлена."),
+            { code: out.error });
+    }
     if (code !== 0) throw new Error(out?.error || "Ошибка модуля доказательств.");
     return out;
 }
@@ -165,6 +170,8 @@ export async function seal50(address, value, rcm, cm, domain, memo = "") {
     } finally { eph.secretKey.fill(0); dh?.fill(0); ss?.fill(0); }
 }
 export async function open50(k, enc, cm, domain) {
+    // Match the key's network before opening a note, including during recovery.
+    if (!hex32(domain) || k?.domain !== domain) return null;
     let raw;
     try { raw = unb64(enc); } catch { return null; }
     if (raw.length !== ENC50 || !hex32(cm)) return null;
@@ -188,8 +195,15 @@ export async function open50(k, enc, cm, domain) {
 }
 
 // ── chain view ──
+// Keep the deployed nullifier and spent set unchanged. A wallet-side check
+// separates snapshots and spending keys across payment domains.
+function requireDomain50(keys, domain) {
+    need(hex32(keys?.domain) && keys.domain === domain,
+        "Данные пула и кошелёк относятся к разным сетям или сеть не подтверждена. Обновите данные.");
+}
 /** Download every leaf, check the tree against the node's root, find own notes. */
 export async function scan50(chain, k, onProgress) {
+    requireDomain50(k, chain.paymentNetworkDomain);
     const st = await chain.shieldedState();
     need(st?.enabled === true && Number.isSafeInteger(st.count) && st.count >= 0 && hex32(st.root) && fee50(st) !== null,
         "Скрытые платежи в этой сети не включены.");
@@ -234,17 +248,20 @@ export async function scan50(chain, k, onProgress) {
     for (const l of leaves) {
         const n = await open50(k, l.enc, l.cm, k.domain);
         if (!n) continue;
-        const c = await call50(2, { sk: k.sk, value: n.value, rcm: n.rcm, nf: l.nf, j: l.j, cm: l.cm });
+        const c = await call50(2, { network: k.domain, sk: k.sk, value: n.value, rcm: n.rcm, nf: l.nf, j: l.j, cm: l.cm });
         if (!c.ok) continue;
-        notes.push({ index: l.index, value: n.value, rcm: n.rcm, memo: n.memo, rho: c.rho, nf: c.nf, cm: l.cm, height: l.height, spent: spent.has(c.nf) });
+        notes.push({ domain: k.domain, index: l.index, value: n.value, rcm: n.rcm, memo: n.memo, rho: c.rho, nf: c.nf, cm: l.cm, height: l.height, spent: spent.has(c.nf) });
     }
     const balance = notes.filter(n => !n.spent).reduce((a, n) => a + n.value, 0);
-    return { root, count: st.count, leaves: cms, notes, balance, state: st, fee: fee50(st), ops, nullifiers: spent, suspect, byNf };
+    return { domain: k.domain, root, count: st.count, leaves: cms, notes, balance, state: st, fee: fee50(st), ops, nullifiers: spent, suspect, byNf };
 }
 
 // ── operations ──
 const dummy = () => ({ sk: randomDigest50(), value: 0, rho: randomDigest50(), rcm: randomDigest50(), index: null });
-const spendOf = (k, n) => ({ sk: k.sk, value: n.value, rho: n.rho, rcm: n.rcm, index: n.index });
+function spendOf(k, n) {
+    requireDomain50(k, n.domain);
+    return { sk: k.sk, value: n.value, rho: n.rho, rcm: n.rcm, index: n.index };
+}
 /** Up to two unspent notes covering `total`; the smallest sufficient single note first. */
 export function selectNotes50(notes, total) {
     const free = notes.filter(n => !n.spent && n.value > 0).sort((a, b) => b.value - a.value);
@@ -254,9 +271,10 @@ export function selectNotes50(notes, total) {
     return null;
 }
 async function build(k, view, ins, outs, pubIn, pubOut, recipient) {
+    requireDomain50(k, view.domain);
     const o = outs.map(t => ({ ...t, apk: parseAddress50(t.address).apk, rcm: randomDigest50() }));
     const wireOuts = o.map(({ apk, value, rcm }) => ({ apk, value, rcm }));
-    const plan = await call50(3, { spends: ins, outs: wireOuts });
+    const plan = await call50(3, { network: k.domain, spends: ins, outs: wireOuts });
     const enc = [];
     for (let j = 0; j < 2; j++) enc.push(await seal50(o[j].address, o[j].value, o[j].rcm, plan.cm[j], k.domain, o[j].memo));
     const seed = bytesToHex(crypto.getRandomValues(new Uint8Array(32)));
@@ -353,7 +371,11 @@ export async function settle50(chain, built, { stillCurrent = () => true, timeou
             // every submission restarts the expiry clock of the kept record, saved before the operation can reach the
             // node: when it cannot be saved, the operation is not submitted again
             let saved = true;
-            try { await onResubmit(); } catch { saved = false; }
+            try {
+                await confirmPoolRoute(chain, import.meta.env?.VITE_BOUND_PAYMENT_DOMAIN);
+                if (stillCurrent()) await onResubmit();
+                else saved = false;
+            } catch { saved = false; }
             if (saved && stillCurrent()) await submit50(chain, built).catch(() => {});
         }
         await new Promise(r => setTimeout(r, everyMs));

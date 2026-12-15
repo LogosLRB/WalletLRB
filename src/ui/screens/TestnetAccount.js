@@ -10,6 +10,7 @@ import { grantAtHeight38, retryLocator38, registerNewAccount, registrationOffer 
 import { protectedAccount } from "../../payment_policy.js";
 import { paymentAddressCode } from "../../payment_recipient.js";
 import { useAnon504, loadAnon504, clearJob504 } from "../anon504.js";
+import { DISCLOSURE50, PUBLIC_KEYS50 } from "../../privacy50.js";
 import { QrCode } from "../Qr504.js";
 
 const shortAnon = a => a.slice(0, 18) + "…" + a.slice(-10);
@@ -27,7 +28,7 @@ function AnonBalance({ anon }) {
         : anon.status === "error" ? html`<small class="muted" role="status">Не удалось проверить: ${anon.error}</small>`
         : anon.status === "stale" ? html`<small class="muted" role="status">Не обновлён: ${anon.error} Нажмите «Обновить».</small>`
         : anon.status === "loading" ? html`<small class="muted" role="status">Считаем анонимный баланс${anon.progress ? ` (${anon.progress})` : ""}…</small>`
-        : html`<small class="muted">Сумму, отправителя и получателя анонимного перевода видят только участники.</small>`}
+        : html`<small class="muted">${DISCLOSURE50.transfer} Пополнение и вывод публичны.</small>`}
         ${anon.notice && html`<small class="muted" role="status">${anon.notice}</small>`}
         ${anon.kept > 0 && !anon.job?.running && html`<small class="muted">Ожидают отправки на этом устройстве: ${anon.kept}.
             <a href="#/shielded" onClick=${e => { e.preventDefault(); setRoute("/shielded"); }}>Открыть</a></small>`}
@@ -64,8 +65,8 @@ function ReceiveAddresses({ rid, anon }) {
             <div data-testid="receive-anon">
             ${anon.address ? html`
                 <code class="rid-full" title=${anon.address}>${shortAnon(anon.address)}</code>
-                <p>Для анонимных переводов: сумму и отправителя увидите только вы. Адрес постоянный — его можно
-                    давать многим, отдельный адрес на каждый платёж не нужен.</p>
+                <p>Этот адрес подходит для переводов внутри пула. Его можно использовать повторно.
+                    ${DISCLOSURE50.transfer} Пополнение и вывод публичны.</p>
                 <${CopyPill} primary text=${anon.address} label="Скопировать адрес" />
                 <p class="muted small">Код сверки: ${paymentAddressCode(anon.address)}</p>
                 <details data-testid="receive-anon-qr"><summary>Показать QR-код</summary>
@@ -271,7 +272,7 @@ export function TestnetAccount({ receive }) {
                 <details><summary>Сеть и подписи</summary>
                     <p>Chain ID · идентификатор сети</p><code class="rid-full">${data.head.chain_id}</code>
                     <p>Домен подписи</p><code class="rid-full">${data.head.payment_network_domain}</code>
-                    <p>Кошелёк подписывает перевод ключами Ed25519 и ML-DSA-65. В блоке видны сумма и оба адреса.</p>
+                    <p>${DISCLOSURE50.ordinary} ${PUBLIC_KEYS50}</p>
                 </details>
             `}
             ${import.meta.env?.VITE_LOGOS_STEALTH27 === "1" && html`

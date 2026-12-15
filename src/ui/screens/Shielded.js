@@ -21,7 +21,7 @@ import { sendCommittedValue } from "../../stealth_send.js";
 import { address27 } from "../../stealth27.js";
 import { Send } from "./Send.js";
 import {
-    shieldWarnings50, exitWarnings50, randomDelay50, wait50, connection50, wasmAvailable50, MIN_OPS50, plural50,
+    DISCLOSURE50, poolDisclosure50, shieldWarnings50, exitWarnings50, randomDelay50, wait50, connection50, wasmAvailable50, MIN_OPS50, plural50,
     freshExit50, reserveExit50, recoverExits50, exitNumber50, exits50, keepExit50, RECOVERY_GAP50,
 } from "../../privacy50.js";
 import {
@@ -143,12 +143,13 @@ export function Shielded() {
             note: OUTSTANDING504.replace(/ Ничего не отправлено:.*$/, ""), noteKind: "warn",
             confirmLabel: "Понимаю, пополнить ещё раз", cancelLabel: "Отмена" })) return;
         const warn = [...warnings, ...CLASSICAL(conn)];
-        const base = "Доказательство строится в браузере, ключи не покидают устройство." +
+        const disclosure = poolDisclosure50(kind);
+        const base = (disclosure ? disclosure + " " : "") + "Доказательство строится в браузере." +
             (delayOn ? " Операция будет подготовлена и отправлена в случайный момент через 1–15 минут, не закрывайте вкладку." : "");
         // v50.4: one line, the list under "подробнее" (never a wall of text).
         const note = warn.length ? html`<p>${base}</p><details><summary>Что может связать эту операцию с вами: ${warn.length}
             ${plural50(warn.length, ["пункт", "пункта", "пунктов"])} (подробнее)</summary>${listOf(warn)}</details>` : base;
-        if (!await confirmAction({ kind: title, fields, note, noteKind: warn.length ? "warn" : "info",
+        if (!await confirmAction({ kind: title, fields, note, noteKind: disclosure || warn.length ? "warn" : "info",
             confirmLabel: warn.length ? "Понимаю, отправить" : undefined })) return;
         lock(true); fail("");
         const k = keys.current, scope = scope504(k);
@@ -320,8 +321,7 @@ export function Shielded() {
 
     return html`<div class="screen">
         <${Card} kind="hero" title="Анонимный баланс · CANDIDATE">
-            <p>Только Testnet D. Анонимные переводы не показывают в блокчейне сумму, отправителя и получателя.
-               Пополнение анонимного баланса и вывод из него видны как обычные переводы. Комиссия операции: ${feeText}.</p>
+            <p>Только Testnet D. ${DISCLOSURE50.transfer} Пополнение и вывод публичны. Комиссия операции — ${feeText}.</p>
             <${Connection504} conn=${conn} />
             ${status && html`<p role="status">${status}</p>`}
             ${error && html`<${Notice} kind="error">${error}<//>`}
@@ -329,11 +329,10 @@ export function Shielded() {
                 <div class="balance-headline"><span class="balance-amount">${formatLgn(String(usable.balance))}</span></div>
                 ${buildable50(view) && html`<${Notice} kind="warn">${buildable50(view)}<//>`}
                 ${Number.isSafeInteger(ops) && ops < MIN_OPS50 && html`<p data-testid="small-pool">Анонимных операций в сети пока мало
-                    (${ops} ${plural50(ops, OPS)}): пополняйте заранее и круглыми суммами.</p>`}
+                    (${ops} ${plural50(ops, OPS)}). Сопоставить вход и выход легче.</p>`}
                 <details data-testid="pool-details"><summary>Подробнее о пуле</summary>
                     <p>Частей вашего анонимного баланса (нот): ${free.length}. Всего нот в пуле: ${view.count}, операций: ${Number.isSafeInteger(ops) ? ops : "—"}.</p>
-                    <p>Пока участников мало, вход и выход можно сопоставить по суммам и времени. Пользуйтесь круглыми суммами
-                       и не выводите сразу после пополнения.</p>
+                    <p>Количество операций не показывает число участников. Вход и выход можно сопоставить по суммам и времени.</p>
                 </details>
                 ${free.length > 0 && html`<details><summary>Поступления и сообщения</summary>
                     <ul>${free.map(n => html`<li key=${n.index}>${formatLgn(String(n.value))}, блок ${n.height}${n.memo
@@ -348,8 +347,7 @@ export function Shielded() {
             <${Button} kind="secondary" disabled=${busy} onClick=${() => setRoute("/dashboard")}>Назад<//>
         <//>
         <${Card} title="Пополнить анонимный баланс">
-            <p>Сумма перейдёт с вашего открытого баланса. Пополнение видно всем, поэтому безопаснее пополнять заранее,
-               круглой суммой, а отправлять позже.</p>
+            <p>${DISCLOSURE50.shield}</p>
             ${field("Сумма, LGN", shieldAmount, setShieldAmount, busy, "decimal")}
             <${Button} disabled=${busy || !shieldMicro || !fee || shieldMicro <= fee} onClick=${() => run("Пополнить анонимный баланс", [
                 { label: "Сумма", value: formatLgn(String(shieldMicro)) },
@@ -358,13 +356,13 @@ export function Shielded() {
                 { label: "Спишется с открытого баланса", value: formatLgn(String(shieldMicro + FEE_STANDARD)) },
             ], "shield", v => prepareShield50(k, v, shieldMicro), shieldWarnings50({ state: view?.state, amount: shieldMicro }))}>Пополнить<//>
         <//>
-        <${Card} title="Анонимный перевод">
-            <p>Отправляйте анонимно с экрана «Отправить»: вставьте анонимный адрес получателя (lrbz50.…).
-               Если анонимного баланса не хватит, кошелёк сам пополнит его одним подтверждением.</p>
+        <${Card} title="Перевод внутри пула">
+            <p>На экране «Отправить» вставьте адрес получателя lrbz50.… Если средств в пуле не хватит,
+               кошелёк покажет сумму публичного пополнения до подтверждения.</p>
             <${Button} kind="secondary" disabled=${busy} onClick=${() => setRoute("/send")}>Открыть «Отправить»<//>
         <//>
         <${Card} title="Вывести на открытый адрес">
-            <p>Сумма и адрес получателя вывода будут видны в блоке.</p>
+            <p>${DISCLOSURE50.unshield}</p>
             <div role="radiogroup" aria-label="Куда вывести">
                 ${[["fresh", "Новый одноразовый счёт этого кошелька (рекомендуется)"], ["main", "Основной адрес"], ["other", "Другой адрес lrbpq2"]]
                     .map(([id, label]) => html`<label class="radio" key=${id}>

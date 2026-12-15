@@ -5,6 +5,24 @@ import { sha256 } from "@noble/hashes/sha2";
 import { bytesToHex, concatBytes, utf8ToBytes } from "@noble/hashes/utils";
 import { FEE50 } from "./shielded50.js";
 
+// Facts that apply even for a large pool or a delayed send. Keep these visible before signing,
+// independent of the optional risk hints in shieldWarnings50 and exitWarnings50.
+export const PUBLIC_KEYS50 = "При первом расходовании с этого адреса в блоке публикуются открытые ключи Ed25519 и ML-DSA-65.";
+export const DISCLOSURE50 = Object.freeze({
+    shield: "Пополнение видно всем. По адресу депозита можно напрямую связать его с вашим открытым адресом и суммой пополнения.",
+    transfer: "Внутри пула сумма и адреса сторон скрыты. Время и комиссия видны. Полная анонимность не гарантируется.",
+    unshield: "При выводе сумма и адрес получателя видны всем. Вход и выход можно сопоставить по сумме и времени.",
+    ordinary: "Обычный перевод. Сумма, оба адреса и время видны в блоке.",
+    stealth: "Публичный перевод по стелс-RID. Сумма, оба адреса и время видны в блоке. Один RID всегда ведёт на один адрес.",
+});
+
+export function poolDisclosure50(kind) {
+    if (kind === "shield") return DISCLOSURE50.shield + " " + PUBLIC_KEYS50;
+    if (kind === "unshield") return DISCLOSURE50.unshield;
+    if (kind === "transfer") return DISCLOSURE50.transfer;
+    return null; // A merge has no public deposit or withdrawal.
+}
+
 /** Below this many pool operations an exit is easy to match with an entry. */
 export const MIN_OPS50 = 50;
 /** Blocks (~8 s each, so about an hour) a note should rest in the pool before it leaves. */

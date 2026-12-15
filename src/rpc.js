@@ -1,3 +1,4 @@
+import { shieldedWire } from "./shielded_wire.js";
 import { asU64 } from "./uint.js";
 
 // Minimal HTTP client for the chain endpoints S1b needs.
@@ -153,7 +154,7 @@ export class ChainClient {
         return this.#getJson("/shielded/ops/" + height);
     }
     async shieldedSubmit(op) {
-        return this.#postJson("/shielded/submit", op);
+        return this.#postJson("/shielded/submit", shieldedWire(op));
     }
 
     async txStatus(id) {

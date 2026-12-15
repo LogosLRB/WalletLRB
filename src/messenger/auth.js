@@ -1,9 +1,9 @@
 import bs58 from "bs58";
 import { ed25519 } from "@noble/curves/ed25519";
 import { bytesToHex } from "@noble/hashes/utils";
-import { sign as signMlDsa } from "../crypto/ml_dsa.js";
+import { sign as signMlDsa, verify as verifyMlDsa } from "../crypto/ml_dsa.js";
 
-const actions = new Set(["poll", "ack", "subscribe", "status"]);
+const actions = new Set(["poll", "ack", "pad", "subscribe", "status"]);
 const encoder = new TextEncoder();
 const version = 2;
 
@@ -40,6 +40,12 @@ export function signMailboxAction(secrets, action, endpoint, references = []) {
         issued, auth.expires, auth.nonce, references,
     ]));
     auth.ed = btoa(String.fromCharCode(...ed25519.sign(message, secrets.ed25519Seed)));
-    auth.pq = btoa(String.fromCharCode(...signMlDsa(message, secrets.mlDsaSk)));
+    // Fail before dispatch if the local mailbox identity was restored incompletely.
+    // The relay must still verify both signatures and enforce expiry and nonce use.
+    const signature = signMlDsa(message, secrets.mlDsaSk);
+    if (!verifyMlDsa(signature, message, secrets.mlDsaPk)) {
+        throw new Error("Mailbox signing keys do not match");
+    }
+    auth.pq = btoa(String.fromCharCode(...signature));
     return { auth, references };
 }

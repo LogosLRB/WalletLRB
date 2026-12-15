@@ -5,6 +5,7 @@ import { useEffect, useState } from "preact/hooks";
 import { getAppState, subscribe, useAppState } from "./state.js";
 import { liveHead37 } from "../local_stealth37.js";
 import { keys50, dispose50, fee50 } from "../shielded50.js";
+import { confirmedFunding504 } from "../send504.js";
 import { load504 } from "../store504.js";
 import { wasmAvailable50, connection50 } from "../privacy50.js";
 import {
@@ -111,13 +112,14 @@ export async function runAnon504(params) {
     // v50.4 (fourth review): a job whose outcome is unknown is never replaced (it holds the operation a later scan settles).
     if (!terminal504(cur.job)) throw Object.assign(new Error("Результат предыдущего анонимного перевода ещё неизвестен. Чтобы не " +
         "заплатить дважды, новый перевод недоступен, пока он не прояснится: нажмите «Обновить счёт» позже."), { outcome: "not-sent" });
+    const pay = confirmedFunding504(params);
     const job = { running: true, id: Date.now(), text: "Начинаем…", step: 0, of: params.plan.steps.length, plan: params.plan, to: params.to,
         depositSent: false, topUpDone: false, heights: [], await: null };
     set({ job });
     const mine = () => cur?.job?.id === job.id && cur.session === session && cur.chain === chain &&
         getAppState().session === session && !session.locked;
     try {
-        const r = await write504(() => run504({ ...params, chain, keys: cur.keys, view: cur.view,
+        const r = await write504(() => run504({ ...params, pay, chain, keys: cur.keys, view: cur.view,
             stillCurrent: () => mine() && (params.stillCurrent?.() ?? true),
             onDeposit: () => { if (mine()) set({ job: { ...cur.job, depositSent: true } }); },
             // the operation whose outcome a later scan settles, if the answer is lost (settleJob504)

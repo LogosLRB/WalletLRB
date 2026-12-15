@@ -1,5 +1,5 @@
 // Testnet D web interface revision, separate from the chain and the package.
-export const WALLET_RELEASE = "v50.4";
+export const WALLET_RELEASE = "v50.5";
 
 function parse(value) {
     const m = typeof value === "string" && /^v([1-9]\d{0,5})\.(0|[1-9]\d{0,5})$/.exec(value);
