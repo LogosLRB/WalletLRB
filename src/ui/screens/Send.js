@@ -5,14 +5,14 @@ import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { html } from "../htm.js";
 import { getAppState, setAppState, useAppState } from "../state.js";
 import { ridFromSession } from "../app.js";
+import { oncePrefix } from "../../address51.js";
 import { readStealthRid } from "../../once44.js";
 import { account27, dispose27 } from "../../stealth27.js";
 import * as walletStore from "../../wallet_store.js";
 import { sendStealthValue, sendCommittedValue } from "../../stealth_send.js";
 import { confirmedByHeight35 } from "../../height_receipt35.js";
-import { checkReleaseReceipt } from "../../round_finality.js";
 import { sendLegacyRegistryValue, RecipientNotRegisteredError } from "../../legacy_registry_send.js";
-import { protectedAccount, paymentReceipt, paymentFailure } from "../../payment_policy.js";
+import { protectedAccount, readPaymentStatus, paymentFailure } from "../../payment_policy.js";
 import { committedAddressPrefix, hybridPaymentRid, signLgnTransferV559 } from "../../tx.js";
 import { FEE_TIERS, DEFAULT_FEE_TIER, feeForTier, transferDebit, transferableBalance, deferredFeeFromRefusal } from "../../fees.js";
 import {
@@ -52,6 +52,7 @@ export function Send({ single = null, initialRecipient = "" } = {}) {
     const testnet21 = import.meta.env?.VITE_LOGOS_TESTNET21 === "1";
     const app = useAppState();
     const mainForm = testnet21 && !preset;
+    const [requireSingleCredit, setSingleCredit] = useState(false);
     const [recipient, setRecipient] = useState(initialRecipient);
     const [ticket, setTicket] = useState(null);
     const oneRid = testnet21 && !initialRecipient && import.meta.env?.VITE_LOGOS_STEALTH27 === "1"
@@ -117,29 +118,7 @@ export function Send({ single = null, initialRecipient = "" } = {}) {
             return () => { cancelled = true; };
         }
         const check = async () => {
-            let status;
-            try {
-                const current = await app.chain.txStatus(okTxid);
-                const head = await app.chain.head();
-                status = paymentReceipt(okTxid, ticket.domain, current, head);
-                if (testnet21 && status.state === "finalized") {
-                    let record;
-                    try { record = await app.chain.finality(okTxid); }
-                    catch { /* An older node cannot supply a certificate. */ }
-                    if (cancelled) return;
-                    if (!record) {
-                        status = { ...status, state: "unchecked", terminal: false };
-                    } else {
-                        const checked = checkReleaseReceipt(record, okTxid, status.height, ticket.domain);
-                        status = checked.verified && checked.from === ticket.from && checked.to === ticket.to
-                            && checked.amount === ticket.amount
-                            ? { ...status, state: "verified", count: checked.voters.length }
-                            : { ...status, state: "mismatch" };
-                    }
-                }
-            } catch {
-                status = { state: "unknown", terminal: false };
-            }
+            const status = await readPaymentStatus(app.chain, ticket, () => !cancelled);
             if (cancelled) return;
             const exhausted = !status.terminal && ++attempts >= 20;
             if (ticket.uncertain && status.terminal) setErr(null);
@@ -185,6 +164,7 @@ export function Send({ single = null, initialRecipient = "" } = {}) {
     const [pendingAck, setAckOutstanding] = useState(null);
     const [publicGrant, setPublicGrant] = useState(null);
     const target = mainForm ? recipient504(recipient, app.chain?.paymentNetworkDomain) : null;
+    const needsKhe = requireSingleCredit && target?.kind !== "khe";
     const anonReady = shielded504 && (anon.status === "ready" || anon.status === "refreshing") && !!anon.view && anon.writer && !anon.guard;
     const anonymous = shielded504 && (target?.kind === "anonymous" || (target?.kind === "ordinary" && anonChoice));
     const anonAction = target?.kind === "ordinary" ? "Вывести на открытый адрес" : "Перевести внутри пула";
@@ -243,7 +223,7 @@ export function Send({ single = null, initialRecipient = "" } = {}) {
     }, [job?.id, job?.running, job?.depositSent, job?.topUpDone]);
 
     async function submitAnonymous(approvedPublicDebit = 0) {
-        if (active.current || job?.running) return;
+        if (requireSingleCredit || active.current || job?.running) return;
         setErr(null);
         clearJob504();
         if (!app.chain || !app.session || !app.head || !fromRid) { setErr("Дождитесь получения параметров сети."); return; }
@@ -364,6 +344,7 @@ export function Send({ single = null, initialRecipient = "" } = {}) {
 
     async function submitTx() {
         if (waiting || active.current) return;
+        if (needsKhe) { setErr("Для одного зачисления нужен адрес KHE lrbpq2_once_."); return; }
         if (oneRid?.error) { setErr(oneRid.error); return; }
         if (oneRid && contactAddress) { setErr("Сначала снимите выбор сохранённого контакта."); return; }
         if (once && (!testnet21 || import.meta.env?.VITE_LOGOS_STEALTH27 !== "1" ||
@@ -385,6 +366,7 @@ export function Send({ single = null, initialRecipient = "" } = {}) {
         const checked = checkedRecipient(oneRid?.address ?? recipient, contact, {
             allowHybrid: enabled && !stealth,
             allowCommitted: committedEnabled && !stealth,
+            networkDomain: account.domain,
         });
         if (checked.error) {
             setErr(checked.error);
@@ -437,12 +419,12 @@ export function Send({ single = null, initialRecipient = "" } = {}) {
                     ...(!oneRid ? [{ label: "Контакт", value: checked.contact?.label ?? "Адрес без проверенного контакта" }] : []),
                     { label: "Код сверки адреса", value: checked.code, mono: true },
                     { label: "Сумма", value: formatLgn(amount) },
-                    { label: "Комиссия", value: testnet21 ? formatLgn(feeMicro) : `${formatLgn(feeMicro)} · ${feeTier}` },
+                    { label: "Комиссия", value: testnet21 ? formatLgn(debit.fee) : `${formatLgn(feeMicro)} · ${feeTier}` },
                     { label: "Всего к списанию", value: formatLgn(debit.total) },
                     { label: "Отправитель", value: fromRid, mono: true },
                     ...(committed ? [{ label: "Домен подписи", value: account.domain, mono: true }] : []),
                 ],
-                note: committed ? visibility504(oneRid ? "stealth" : "ordinary", false) + " " + PUBLIC_KEYS50 +
+                note: committed ? visibility504(oneRid ? "stealth" : recipientTrim.startsWith(oncePrefix) ? "khe" : "ordinary", false) + " " + PUBLIC_KEYS50 +
                     " Сверьте полный адрес с получателем." + (once ? " Узел получит запрос баланса отправителя." : "")
                     : "Сверьте полный адрес с получателем. В блоке будут видны оба адреса, сумма и время.",
                 noteKind: "warn",
@@ -458,13 +440,13 @@ export function Send({ single = null, initialRecipient = "" } = {}) {
             if (!mounted.current) return;
             if (single) {
                 temporary = account27(current.session.secrets, account.domain, single.index);
-                if (temporary.address !== fromRid) throw new Error("Сверьте номер разового адреса.");
+                if (temporary.address !== fromRid) throw new Error("Сверьте номер отдельного адреса.");
             }
             const senderSecrets = temporary ?? app.session.secrets;
             let txid;
             if (committed) {
                 const payment = {
-                    confirmedDomain: account.domain,
+                    requireSingleCredit, confirmedDomain: account.domain,
                     from: fromRid, to: recipientTrim, amount, fee: feeMicro,
                     checkFunds: requireFunds,
                     stillCurrent: () => mounted.current && getAppState().session === app.session &&
@@ -609,7 +591,7 @@ export function Send({ single = null, initialRecipient = "" } = {}) {
         <${ScreenHeader} title="Отправить LGN" />
 
         <${Card}>
-            ${single && html`<p>Списание с разового адреса № ${single.number ?? single.index}</p><code class="rid-full">${fromRid}</code>`}
+            ${single && html`<p>Списание с отдельного адреса № ${single.number ?? single.index}</p><code class="rid-full">${fromRid}</code>`}
             ${!testnet21 && html`<label class="field">
                 <span class="field-label">Счёт списания</span>
                 <select class="field-input" value=${addressMode} disabled=${busy || once} onChange=${e => {
@@ -660,16 +642,22 @@ export function Send({ single = null, initialRecipient = "" } = {}) {
                 value=${recipient}
                 onInput=${v => { if (memo && recipient504(v, app.chain?.paymentNetworkDomain).address !== target?.address) setMemo("");
                     setRecipient(v); setErr(null); }}
-                placeholder=${mainForm ? "lrbpq2_…, lrbz50.… или lrbs1_…" : "Введите полный RID"}
+                placeholder=${mainForm ? "lrbpq2_…, lrbs1_… или lrbpq2_once_…" : "Введите полный RID"}
                 disabled=${busy || waiting || !!initialRecipient || !!ticket?.once}
                 autocapitalize="off"
                 dir="ltr"
-                error=${contact && checkedRecipient(recipient, contact).error}
+                error=${contact && checkedRecipient(recipient, contact, { networkDomain: account.domain }).error}
                 autocomplete="off"
                 spellcheck=${false}
             />
 
-            ${mainForm && import.meta.env?.VITE_LOGOS_STEALTH27 === "1" && !ticket && html`
+            ${mainForm && !ticket && html`<label class="toggle-row">
+                <input type="checkbox" checked=${requireSingleCredit} disabled=${busy || waiting}
+                    onChange=${e => { setSingleCredit(e.target.checked); setErr(null); }} />
+                <span>Только KHE (lrbpq2_once_) · сеть разрешает одно зачисление</span>
+            </label>`}
+            ${needsKhe && html`<p role="status">Введите полный KHE-адрес этой сети. Код lrbs1_ и обычный адрес допускают повторные зачисления.</p>`}
+            ${mainForm && (import.meta.env?.VITE_LOGOS_STEALTH27 === "1" || recipient.trim().startsWith(oncePrefix)) && !ticket && html`
                 <p class="muted small" role="status" data-testid="recipient-kind" data-kind=${target.kind}>${target.kind === "invalid"
                     ? target.error : visibility504(target.kind, anonymous)}</p>`}
             ${shielded504 && target.kind === "ordinary" && !ticket && html`<div role="radiogroup" aria-label="Как отправить" class="send-mode">
@@ -703,6 +691,8 @@ export function Send({ single = null, initialRecipient = "" } = {}) {
             />
 
             ${testnet21 && preset && html`<p>Комиссия ${formatLgn(networkFee)}</p>`}
+            ${testnet21 && !anonymous && html`<p class="muted small">Комиссия за открытый перевод — 783 микро-LGN (0,000783 LGN).
+                В запросе допустимы только 0 или 783. В обоих случаях спишется сумма перевода плюс 783 микро-LGN.</p>`}
             ${!testnet21 && html`<div class="fee-tier-picker">
                 <span class="field-label">Скорость (комиссия)</span>
                 ${FEE_TIERS.filter(t => !testnet21 || t.id === DEFAULT_FEE_TIER).map((t) => html`<label class="fee-tier-opt${feeTier === t.id ? " is-active" : ""}">
@@ -778,7 +768,7 @@ export function Send({ single = null, initialRecipient = "" } = {}) {
             ${err ? html`<${Notice} kind="error">${err}<//>` : null}
 
             <div class="btn-stack">
-                <${Button} kind="primary" busy=${busy} disabled=${!fromRid || waiting || !!(ticket && once) || (anonymous && !!job?.running)
+                <${Button} kind="primary" busy=${busy} disabled=${needsKhe || !fromRid || waiting || !!(ticket && once) || (anonymous && !!job?.running)
                     || (poolTransfer && !approval)}
                     onClick=${!anonymous ? submitTx : plan?.ok && plan.topUp > 0 && (!poolTransfer || granted)
                         ? () => submitAnonymous(plan.fromOpen) : () => submitAnonymous()}>

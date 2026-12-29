@@ -1,3 +1,4 @@
+import { supportedFormat } from "../shielded_format.js";
 // Testnet D v50.4: the anonymous balance shared by the main, Send and Receive screens.
 // One scan per unlocked session (the whole pool, no per-note request, exactly as the v50.3 screen),
 // refreshed on demand and after every payment. The derived keys are dropped when the session changes.
@@ -52,7 +53,7 @@ export async function loadAnon504({ force = false } = {}) {
         const readAt = Date.now();
         const head = await liveHead37(chain, session, ok);
         if (!ok()) return;
-        if (head.shielded?.format !== "shielded50-v1") { set({ status: "off" }); return; }
+        if (!supportedFormat(head.shielded?.format)) { set({ status: "off" }); return; }
         let keys = cur.keys;
         if (!keys) {
             keys = await keys50(session.secrets, chain.paymentNetworkDomain);

@@ -2,18 +2,14 @@
 //
 // ## What lives here vs. in keystore
 //
-// Keystore (`src/keystore/index.js`) holds the BIP-39 entropy
-// encrypted by the user's password. That's the ONLY thing the user's
-// password protects.
+// Keystore (`src/keystore/index.js`) uses the wallet password to encrypt
+// BIP-39 entropy.
 //
 // Wallet state (THIS module) holds operational data — RPC URL, theme,
 // cached RID, registry status, the inbox of recovered stealth
-// outputs, the activity log, the scan cursor. Stored unencrypted in
-// IndexedDB. Per-origin same-origin policy is the trust boundary.
-// Anyone who can read this database can already read the encrypted
-// keystore record too; encrypting the inbox would only protect against
-// the user's own spam-blocker filters, not against any realistic
-// attacker.
+// outputs, the activity log, and the scan cursor. IndexedDB stores
+// these fields directly. DCM recovery uses app-encrypted envelopes
+// derived from the unlocked wallet root.
 //
 // ## Why a separate DB
 //
@@ -206,6 +202,77 @@ export async function appendList(field, item, opts = {}) {
                 reject(transaction.error ?? new Error("idb append tx failed"));
             transaction.onabort = () =>
                 reject(transaction.error ?? new Error("idb append tx aborted"));
+        });
+    } finally {
+        db.close();
+    }
+}
+
+// Reserve an exit/claim across tabs and move its receipt into activity atomically.
+export async function changeStakeRecovery(scope, change) {
+    const db = await openWalletStateDb();
+    try {
+        return await new Promise((resolve, reject) => {
+            const transaction = db.transaction(STORE_NAME, "readwrite", { durability: "strict" });
+            const store = transaction.objectStore(STORE_NAME);
+            const request = store.get(RECORD_ID);
+            let changed = false;
+            let error;
+            request.onsuccess = () => {
+                try {
+                    const state = request.result ?? { ...defaultState(), id: RECORD_ID };
+                    const pending = { ...state.stakeRecovery };
+                    const update = change(pending[scope]);
+                    if (!update) return;
+                    if (update.pending) pending[scope] = update.pending;
+                    else delete pending[scope];
+                    const activity = state.activity ?? [];
+                    const receipt = update.receipt;
+                    if (receipt && !activity.some(row => row.kind === receipt.kind && row.txid === receipt.txid)) {
+                        state.activity = [...activity, receipt].slice(-1000);
+                    }
+                    store.put({ ...state, stakeRecovery: pending, updatedAt: Math.floor(Date.now() / 1000) });
+                    changed = true;
+                } catch (cause) {
+                    error = cause;
+                    transaction.abort();
+                }
+            };
+            transaction.oncomplete = () => resolve(changed);
+            transaction.onabort = () => reject(error ?? transaction.error ?? new Error("Stake recovery write failed"));
+        });
+    } finally {
+        db.close();
+    }
+}
+
+/** Replace an opaque DCM envelope only if it still matches the caller's read. */
+export async function replaceDcmRecoveryEnvelope(scope, previous, next) {
+    if (typeof scope !== "string" || !/^[0-9a-f]{64}$/.test(scope) ||
+        typeof next?.nonce !== "string" || !/^[0-9a-f]{24}$/.test(next.nonce) ||
+        typeof next.cipher !== "string" || next.cipher.length < 32 || next.cipher.length % 2 !== 0 ||
+        /[^0-9a-f]/.test(next.cipher)) {
+        throw new TypeError("Invalid DCM recovery envelope");
+    }
+    const db = await openWalletStateDb();
+    try {
+        return await new Promise((resolve, reject) => {
+            const transaction = db.transaction(STORE_NAME, "readwrite", { durability: "strict" });
+            const store = transaction.objectStore(STORE_NAME);
+            const request = store.get(RECORD_ID);
+            let replaced = false;
+            request.onsuccess = () => {
+                const state = request.result ?? { ...defaultState(), id: RECORD_ID };
+                const current = state.dcmRecovery?.[scope];
+                if ((current === undefined) !== (previous === undefined) ||
+                    current?.nonce !== previous?.nonce || current?.cipher !== previous?.cipher) return;
+                const envelope = { nonce: next.nonce, cipher: next.cipher };
+                const dcmRecovery = { ...state.dcmRecovery, [scope]: envelope };
+                store.put({ ...state, dcmRecovery, updatedAt: Math.floor(Date.now() / 1000) });
+                replaced = true;
+            };
+            transaction.oncomplete = () => resolve(replaced);
+            transaction.onabort = () => reject(transaction.error ?? new Error("DCM recovery write failed"));
         });
     } finally {
         db.close();

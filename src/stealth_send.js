@@ -1,9 +1,10 @@
-// Testnet D. The recipient issues the one-time address. Both modes use
+// Testnet D. The code resolves to a reusable public address. Both modes use
 // exactly the same committed envelope. Amount and addresses stay public.
+import { isReceipt51 } from "./address51.js";
 import { readStealthRid, reserveSend44 } from "./once44.js";
 import { computeTxId } from "./canonical.js";
 import { protectedAccount, signPinnedPayment } from "./payment_policy.js";
-import { isCommittedPaymentRid } from "./tx.js";
+import { isBoundPaymentRid } from "./tx.js";
 import { asU64 } from "./uint.js";
 import { transferDebit, FEE_STANDARD } from "./fees.js";
 
@@ -11,7 +12,7 @@ export async function sendStealthValue(chain, keys, opts) {
     const domain = chain.paymentNetworkDomain;
     const rid = readStealthRid(opts?.recipient_rid, domain);
     if (!rid?.address || (opts.to !== undefined && opts.to !== rid.address))
-        throw Error(rid?.error ?? "Вставьте разовый стелс-RID получателя целиком (lrbs1_).");
+        throw Error(rid?.error ?? "Вставьте стелс-RID получателя целиком (lrbs1_).");
     if (opts.hybrid === false) throw Error("Для Testnet D нужны обе подписи.");
     const txid = await sendCommittedValue(chain, keys, { ...opts, to: rid.address,
         confirmedDomain: opts.confirmedDomain ?? domain }, true);
@@ -22,7 +23,10 @@ export async function sendCommittedValue(chain, keys, opts, once = false) {
     const { confirmedDomain, to, amount, fee = FEE_STANDARD, onDispatch,
         stillCurrent = () => true, checkFunds } = opts;
     const pin = chain.paymentNetworkDomain;
-    if (!pin || pin !== confirmedDomain || !isCommittedPaymentRid(to) || !stillCurrent())
+    if (opts.requireSingleCredit && !isReceipt51(to, pin))
+        throw Error("Для одного зачисления нужен адрес KHE lrbpq2_once_ этой сети.");
+    if (!pin || pin !== confirmedDomain ||
+        !isBoundPaymentRid(to, pin) || !stillCurrent())
         throw Error("Проверьте адрес получателя, кошелёк и сеть.");
     if (!asU64(amount) || ((once || import.meta.env?.VITE_LOGOS_TESTNET21 === "1") && ![0n, BigInt(FEE_STANDARD)].includes(asU64(fee))))
         throw Error("Проверьте сумму и комиссию Testnet D.");

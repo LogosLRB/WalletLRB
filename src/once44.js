@@ -54,7 +54,7 @@ async function profileTag44(db, domain, address) {
     });
     if (key?.extractable !== false || key.type !== "secret" || key.algorithm?.name !== "HMAC" ||
         key.algorithm?.hash?.name !== "SHA-256" || key.algorithm?.length !== 256)
-        throw Error("Не удалось проверить локальную историю разовых адресов.");
+        throw Error("Не удалось проверить локальную историю отправок по RID.");
     const tag = await subtle.sign("HMAC",key,encode("LOGOS/once44/profile/v2\0"+domain+"\0"+address));
     return "used-v2:" + bytesToHex(new Uint8Array(tag));
 }
@@ -67,7 +67,7 @@ export async function reserveSend44(root, domain, address) {
         encode("LOGOS/TestnetD/local-dispatch/v1\0" + address), 32);
     const key = bytesToHex(token);
     token.fill(0);
-    const failure = () => Error("Не удалось сохранить отметку о разовом платеже. Отправка отменена.");
+    const failure = () => Error("Не удалось сохранить отметку о попытке отправки. Отправка отменена.");
     return new Promise((resolve, reject) => {
         let open;
         try { open = indexedDB.open("logos-testnet-sends44", 1); }
@@ -85,7 +85,7 @@ export async function reserveSend44(root, domain, address) {
                 tx.onabort = () => {
                     db.close();
                     reject(tx.error?.name === "ConstraintError"
-                        ? Error("Для этого стелс-RID уже была попытка отправки. Проверьте историю. Для нового платежа нужен новый RID.")
+                        ? Error("В этом браузере уже была попытка отправки по этому стелс-RID. Проверьте историю. Для нового платежа нужен новый RID.")
                         : failure());
                 };
                 const store = tx.objectStore("sent");

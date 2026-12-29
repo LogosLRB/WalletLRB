@@ -3,17 +3,21 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { ed25519 } from "@noble/curves/ed25519";
 import { keygen, verify } from "../src/crypto/ml_dsa.js";
 import { pollBatch, ackFrames } from "../src/messenger/mailbox.js";
-import { call50, scan50, prepareShield50, prepareTransfer50, MAX50 } from "../src/shielded50.js";
+import { call50, scan50, prepareShield50, prepareTransfer50, MAX50, buildable50 } from "../src/shielded50.js";
 import { scan504 } from "../src/anon504_run.js";
 
 const domain = "ab".repeat(32), other = "cd".repeat(32);
 const zero = "00".repeat(32);
 describe("shielded wallet safety and compatibility", () => {
     it("reports invalid amounts consistently, then continues on the same WASM module", async () => {
-        const { sk } = await call50(1, { seed: zero });
-        const n = { sk, rcm: zero, j: 0, nf: [zero, zero], cm: zero, value: MAX50 };
+        const { sk, apk } = await call50(1, { seed: zero });
+        const n = { network: domain, sk, rcm: zero, j: 0, nf: [zero, zero], cm: zero, value: MAX50 };
         const before = await call50(2, n);
         await expect(call50(2, { ...n, value: MAX50 + 1 }))
+            .rejects.toMatchObject({ name: "RangeError", code: "amount_out_of_range" });
+        const input = { sk, value: 0, rho: zero, rcm: zero };
+        const output = { apk, value: 0, rcm: zero };
+        await expect(call50(3, { network: domain, spends: [input, input], outs: [output, { ...output, value: MAX50 + 1 }] }))
             .rejects.toMatchObject({ name: "RangeError", code: "amount_out_of_range" });
         expect(await call50(2, n)).toEqual(before);
     });
@@ -53,7 +57,8 @@ describe("signed mailbox requests with an in-memory transport", () => {
     afterEach(() => vi.unstubAllGlobals());
 
     it("signs both actions, including the references, without falling back to unsigned HTTP", async () => {
-        const transport = vi.fn(async () => ({ ok: true, json: async () => ({ frames: [] }) }));
+        const transport = vi.fn(async url => Response.json(url.endsWith("/ack")
+            ? {ok:true, acknowledged:1} : {frames:[]}));
         vi.stubGlobal("fetch", transport);
         expect(await pollBatch(identity, endpoint)).toEqual([]);
         await ackFrames(identity, [ack], endpoint);
@@ -110,5 +115,29 @@ describe("same-domain release pin for a pool operation", () => {
         await expect(confirmPoolRoute({...chain,baseUrl:"https://other.invalid/api"},domain)).rejects.toThrow("Сеть");
         await expect(confirmPoolRoute(chain,other)).rejects.toThrow("Сеть");
         expect(chain.head).not.toHaveBeenCalled();
+    });
+
+    it("requires the pinned head and pool state to agree on the next proof format", async()=>{
+        const {confirmPoolRoute}=await import("../src/payment_policy.js");
+        const id="logos-lrb21-test-"+"aa".repeat(16), url="https://synthetic.invalid/api";
+        vi.stubEnv("VITE_LOGOS_TESTNET21","1");
+        vi.stubEnv("VITE_BOUND_PAYMENT_CHAIN_ID",id);
+        vi.stubEnv("VITE_BOUND_PAYMENT_DOMAIN",domain);
+        vi.stubEnv("VITE_BOUND_PAYMENT_RPC_URL",url);
+        const format="shielded51-v2", {root}=await call50(5,{leaves:[]});
+        const head={payment_network_domain:domain,chain_id:id,threshold:3,testnet:true,synthetic_only:true,
+            height:20,finalized:20,signed_blocks:20,operations:["hybrid_payment"],committed_payment_addresses:true};
+        const state={enabled:true,root,count:0,format,fee:7830};
+        const chain={baseUrl:url,paymentNetworkDomain:domain,head:async()=>head,shieldedState:async()=>state};
+        await expect(scan504(chain,{domain})).rejects.toThrow(/Формат/);
+        head.shielded={format};
+        const view=await scan504(chain,{domain});
+        expect(view).toMatchObject({fee:7830,format});
+        expect(buildable50(view)).toBeNull();
+        await expect(prepareShield50({domain},view,7830)).rejects.toThrow(/больше комиссии/);
+        await expect(confirmPoolRoute(chain,domain,format)).resolves.toBeUndefined();
+        head.shielded.format="shielded50-v1";
+        await expect(confirmPoolRoute(chain,domain,format)).rejects.toThrow(/Сеть/);
+        await expect(scan504(chain,{domain})).rejects.toThrow(/Формат/);
     });
 });

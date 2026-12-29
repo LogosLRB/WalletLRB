@@ -5,7 +5,9 @@ import { matchChatKeys, readPrivateChatKeys, UnsafeChatKeys } from "./registry_k
 // UI imports from here only.
 
 import bs58 from "bs58";
-import { withInbox } from "./contacts.js";
+import { withInbox, inboxSignal } from "./contacts.js";
+import { relayAudience } from "./auth.js";
+import { scheduledReader } from "./scheduled_poll.js";
 import { sha256 } from "@noble/hashes/sha256";
 import { bytesToHex } from "@noble/hashes/utils";
 
@@ -312,50 +314,80 @@ export async function flushOutbox(session, chain = null) {
     return { tried, sent, still_queued: listQueuedMessages().length };
 }
 
-/**
- * Poll own mailbox once and process new messages.
- *
- * @param {Object} session    — wallet session
- * @returns {Promise<{decoded: number, failed: number}>}
- */
-export async function pollAndDecrypt(session, chain = null) {
-    if (!session?.secrets) throw new Error("locked: no session");
-    const pollEndpoint = getEndpoint();
+// A service owns one reader between ticks. A standalone poll competes
+// for the same mailbox and releases it after its receipt has settled.
+export function createPollReader(session, chain, {flush = false, onOwned} = {}) {
+    const secrets = session?.secrets;
+    if (!secrets || session.locked) throw new Error("locked: no session");
+    const owner = bs58.encode(secrets.ed25519Pub);
+    const endpoint = getEndpoint();
+    const audience = relayAudience(endpoint);
+    const signal = inboxSignal(owner);
+    const active = () => !session.locked && session.secrets === secrets && getEndpoint() === endpoint;
+    const refresh = () => withInbox(owner, store => store.refreshConversations());
+    async function checkReadKeys() {
+        if (chain?.requireFreshChatKeys !== true) return;
+        const keys = await readPrivateChatKeys(chain, owner);
+        matchChatKeys(keys, bs58.encode(secrets.x25519ScanPub), bs58.encode(secrets.mlKemPk));
+    }
+    const reader = scheduledReader({owner, audience, signal, active, refresh}, async current => {
+        await checkReadKeys();
+        if (!current()) return {skipped:true};
+        onOwned?.();
+        const result = await pollInbox(session, chain, endpoint, current, checkReadKeys);
+        if (!current()) return {skipped:true};
+        if (!flush) return result;
+        return {...result, outbox:await flushOutbox(session, chain)};
+    });
+    return {...reader, signal, endpoint};
+}
 
+export async function pollAndDecrypt(session, chain = null) {
+    const reader = createPollReader(session, chain);
+    try { return await reader.tick(); }
+    finally { await reader.stop(); }
+}
+
+async function pollInbox(session, chain, pollEndpoint, current, checkReadKeys) {
     let decoded = 0;
     let failed = 0;
     const ackList = [];
 
     let frames;
     try {
-        frames = await pollBatch(session.secrets, pollEndpoint);
+        frames = await pollBatch(session.secrets, pollEndpoint, current);
     } catch (e) {
         return { decoded: 0, failed: 0, error: e?.message };
     }
 
+    if (!current()) return {skipped:true};
+    // The operator may have published a new generation during the poll.
+    if (frames.length) await checkReadKeys();
     // Resolve missing sender keys only when a real envelope needs them.
     if (chain && frames.some(frame => frame.payload && !frame.cover)) {
         for (const c of listContacts()) {
+            if (!current()) return {skipped:true};
             const needScan = !c.x25519_pub || !c.mlkem_pub;
             const needPq   = !c.mldsa_pub_hex;
             if (needScan) {
                 try {
                     const keys = await fetchContactKeysFromRegistry(chain, c.rid);
-                    if (keys && keys.x25519_pub && keys.mlkem_pub) {
+                    if (current() && keys && keys.x25519_pub && keys.mlkem_pub) {
                         setContactKeys(c.rid, keys);
                     }
                 } catch { /* ignore — retry next poll */ }
             } else if (needPq) {
                 try {
                     const mldsa = await fetchContactMldsaPub(c.rid);
-                    if (mldsa) setContactKeys(c.rid, { mldsa_pub_hex: mldsa });
+                    if (current() && mldsa) setContactKeys(c.rid, { mldsa_pub_hex: mldsa });
                 } catch { /* ignore */ }
             }
         }
     }
 
     for (const f of frames) {
-        const result = await receiveFrame(session, f, "poll");
+        if (!current()) return {skipped:true};
+        const result = await receiveFrame(session, f, "poll", current);
         if (result.decoded) decoded++;
         if (result.decoded || result.duplicate) {
             ackList.push({ id: f.id, epoch: f.epoch, token: f.token });
@@ -364,8 +396,9 @@ export async function pollAndDecrypt(session, chain = null) {
         }
     }
 
-    if (ackList.length > 0) {
-        try { await ackFrames(session.secrets, ackList, pollEndpoint); } catch { /* ignore */ }
+    if (current() && ackList.length > 0) {
+        try { await ackFrames(session.secrets, ackList, pollEndpoint); }
+        catch { return { decoded, failed, ackPending: true }; } // wait for fresh delivery tokens
     }
     return { decoded, failed };
 }
@@ -473,23 +506,24 @@ async function _processFrame(session, f, inbox) {
  * @param {Function} ackFn            — (id, epoch, token) → void  (ws.ack)
  * @returns {Promise<{decoded:boolean}>}
  */
-export async function ingestPushedFrame(session, f, ackFn) {
-    const result = await receiveFrame(session, f, "ws");
+export async function ingestPushedFrame(session, f, ackFn, current) {
+    const result = await receiveFrame(session, f, "ws", current);
     if (result.decoded || result.duplicate) {
         try { await ackFn(f.id, f.epoch, f.token); } catch { /* retry on redelivery */ }
     }
     return result;
 }
 
-async function receiveFrame(session, frame, source) {
+async function receiveFrame(session, frame, source, current = () => true) {
     if (!session?.secrets || !frame?.payload?.length) return { decoded: false };
     const owner = bs58.encode(session.secrets.ed25519Pub);
     const digest = bytesToHex(sha256(frame.payload));
     try {
         return await withInbox(owner, async inbox => {
+            if (!current()) return { decoded:false };
             if (await inbox.seen(digest)) return { decoded: false, duplicate: true };
             const { opened } = await _processFrame(session, frame, inbox);
-            if (!opened) return { decoded: false };
+            if (!opened || !current()) return { decoded: false };
             const rid = opened.contact.rid;
             await inbox.save(rid, {id:digest,dir:"in",text:new TextDecoder().decode(opened.plaintext),
                 ts:Date.now(),status:"delivered"}, opened.nextRatchet, digest);

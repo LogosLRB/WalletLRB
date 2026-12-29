@@ -1,8 +1,9 @@
-// Testnet D v50.4: one Send screen for ordinary, one-time stealth and anonymous payments.
+// Testnet D v50.4: one Send screen for ordinary, recipient-code and anonymous payments.
 // Pure planning only (no network, no keys): what the recipient text is, which operations a payment
 // needs, what it costs in total and what it reveals. The operations themselves are the v50.3 ones
 // (shielded50.js, stealth_send.js); nothing here changes what the network accepts.
 import { isCommittedPaymentRid, committedAddressPrefix } from "./tx.js";
+import { isReceipt51, oncePrefix } from "./address51.js";
 import { readStealthRid } from "./once44.js";
 import { PREFIX50, MAX50, fee50, parseAddress50, selectNotes50 } from "./shielded50.js";
 import { DISCLOSURE50, poolDisclosure50, isRound50, plural50, shieldWarnings50, exitWarnings50, MIN_OPS50 } from "./privacy50.js";
@@ -11,7 +12,7 @@ export const OPS504 = ["операция", "операции", "операций
 
 /**
  * What the text in the recipient field is.
- * kind: "empty" | "ordinary" (lrbpq2_) | "stealth" (lrbs1_, one-time RID) | "anonymous" (lrbz50.) | "invalid".
+ * kind: "empty" | "ordinary" (lrbpq2_) | "khe" (lrbpq2_once_) | "stealth" (lrbs1_, reusable RID) | "anonymous" (lrbz50.) | "invalid".
  */
 export function recipient504(text, domain) {
     const raw = typeof text === "string" ? text.replace(/^[ \t\r\n]+|[ \t\r\n]+$/g, "") : "";
@@ -24,10 +25,13 @@ export function recipient504(text, domain) {
         const rid = readStealthRid(raw, domain);
         return rid?.address ? { kind: "stealth", address: rid.address, raw: rid.raw } : { kind: "invalid", error: rid?.error };
     }
+    if (raw.startsWith(oncePrefix))
+        return isReceipt51(raw, domain) ? { kind: "khe", address: raw }
+            : { kind: "invalid", error: "KHE-адрес повреждён или выпущен для другой сети." };
     if (raw.startsWith(committedAddressPrefix))
         return isCommittedPaymentRid(raw) ? { kind: "ordinary", address: raw }
             : { kind: "invalid", error: "Обычный адрес lrbpq2_ повреждён или неполный. Скопируйте адрес целиком." };
-    return { kind: "invalid", error: "Не похоже на адрес. Адрес начинается с lrbpq2_ (обычный), lrbz50. (анонимный) или lrbs1_ (разовый стелс-RID)." };
+    return { kind: "invalid", error: "Не похоже на адрес. Адрес начинается с lrbpq2_ (обычный), lrbz50. (анонимный), lrbs1_ (многоразовый код) или lrbpq2_once_ (одно зачисление)." };
 }
 
 /** Smallest amount with at most two significant digits that is not below `micro` (see isRound50). */
@@ -242,9 +246,10 @@ export function privacy504(plan, { state, height, notes, recipient, mainAddress,
 /** Plain sentence about what a payment to this kind of recipient shows publicly. */
 export function visibility504(kind, anonymous) {
     if (kind === "anonymous") return DISCLOSURE50.transfer;
-    if (kind === "stealth") return DISCLOSURE50.stealth + " Для нового платежа нужен новый RID.";
+    if (kind === "khe") return "Публичный перевод на KHE-адрес lrbpq2_once_. Оба адреса и сумма видны в блоке. Допускается одно зачисление.";
+    if (kind === "stealth") return DISCLOSURE50.stealth + " Этот браузер блокирует повторную отправку по коду. Попросите новый RID.";
     if (kind === "ordinary") return anonymous ? DISCLOSURE50.unshield : DISCLOSURE50.ordinary;
-    return "Вставьте адрес получателя: обычный (lrbpq2_…), анонимный (lrbz50.…) или разовый стелс-RID (lrbs1_…).";
+    return "Вставьте адрес получателя: обычный (lrbpq2_…), анонимный (lrbz50.…), многоразовый код (lrbs1_…) или KHE (lrbpq2_once_…, одно зачисление).";
 }
 
 export { fee50 };

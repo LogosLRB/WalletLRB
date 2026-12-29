@@ -1,6 +1,7 @@
 // Optional, foreground-only verification of the already-displayed public heights.
 // No address, wallet index, transaction selector or local match controls this schedule.
 import { checkRound49 } from "./round49.js";
+import { isBlockHeight } from "./uint.js";
 export { checkRound49, checkRoundRange49, checkBlockOrigin, checkLedgerReceipt, checkRegistrationReceipt } from "./round49.js";
 
 async function readRound(height) {
@@ -32,8 +33,7 @@ async function readRound(height) {
 export async function inspectRounds49(listed, current, onHeight = () => {}) {
     const invalid = {status:"invalid"}, stopped = {status:"stopped"};
     if (!Array.isArray(listed) || !listed.length || listed.length > 32 ||
-        listed.some((b,i) => !Number.isSafeInteger(b?.height) || b.height < 1 ||
-            b.height > 999999999999999 || b.height !== listed[0].height + i)) return invalid;
+        listed.some((b,i) => !isBlockHeight(b?.height) || b.height !== listed[0].height + i)) return invalid;
     let checkpoint, quorum = 4;
     for (const [i,b] of listed.entries()) {
         if (!current()) return stopped;
@@ -49,7 +49,7 @@ export async function inspectRounds49(listed, current, onHeight = () => {}) {
         const q = checkRound49(record,b.height,checkpoint);
         if (!q.verified || !q.certifiedRound || !q.proposerDual || q.quorum < 3 ||
             q.block !== b.hash || q.checkpoint.timestamp_ms !== b.time ||
-            !Array.isArray(b.txids) || q.payments !== b.transactions || q.payments !== b.txids.length)
+            !Array.isArray(b.txids) || q.transactions !== b.transactions || q.transactions !== b.txids.length)
             return invalid;
         const txs = JSON.parse(record.proof.value).block.txs;
         if (!txs.every((t,j) => t.id === b.txids[j])) return invalid;

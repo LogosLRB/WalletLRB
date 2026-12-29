@@ -1,4 +1,5 @@
-// Testnet D: receiver-issued single-use accounts. No on-chain announcement,
+import { MAX_ROUND_BYTES } from "./shielded_format.js";
+// Testnet D: receiver-issued separate accounts. No on-chain announcement,
 // no new transaction type. This provides address separation, not a shielded ledger.
 import { hkdf } from "@noble/hashes/hkdf";
 import { sha256, sha512 } from "@noble/hashes/sha2";
@@ -10,6 +11,7 @@ import * as kem from "./crypto/ml_kem.js";
 import * as aead from "./crypto/aes_gcm.js";
 import { PQ_SK_BYTES } from "./crypto/constants.js";
 import { committedPaymentRid } from "./tx.js";
+import { checkBlockOrigin } from "./blockOrigin.js";
 import { verifyFinality } from "./round_finality.js";
 const text=s=>new TextEncoder().encode(s);
 const requireOK=ok=>{if(!ok)throw new Error("Проверьте сеть, адрес, номер или целостность запроса.")};
@@ -40,10 +42,15 @@ export function address27(root,d,i){
 }
 // Only a counter keyed by wallet+network is persisted. IDB serializes writers in different tabs.
 // A new browser must recover the former high-water mark or select a fresh range.
-export const lastIssued27 = (root, domain) => counter27(root, domain, 0, true);
-export const reserve27 = (root, domain, after=0) => counter27(root, domain, after, false);
-async function counter27(root,domain,after,readOnly) {
-    requireOK(Number.isSafeInteger(after)&&after>=0&&after<0x7fffffff);
+export const lastIssued27 = (root, domain) => counter27(root, domain, 0, "read");
+export const reserve27 = (root, domain, after=0) => counter27(root, domain, after, "reserve");
+// Restore a locally supplied high-water mark without issuing another RID.
+// Share the transaction with reservations so an older backup cannot rewind it.
+export const restoreIssued27 = (root, domain, through) => counter27(root, domain, through, "restore");
+async function counter27(root,domain,after,mode) {
+    requireOK(Number.isSafeInteger(after)&&after>=0&&after<=0x7fffffff);
+    if (mode==="reserve") requireOK(after<0x7fffffff);
+    if (mode==="restore") requireOK(after>0);
     const id=bytesToHex(sha256(concatBytes(label("local-counter"),salt(domain),root.ed25519Pub,root.mlDsaPk)));
     return new Promise((ok,fail)=>{
       const req=indexedDB.open("logos-testnet-once27",1);
@@ -52,17 +59,18 @@ async function counter27(root,domain,after,readOnly) {
       req.onsuccess=()=>{
         const db=req.result;
         try{
-          const tx=db.transaction("counters",readOnly ? "readonly" : "readwrite",{durability:"strict"});
+          const tx=db.transaction("counters",mode==="read" ? "readonly" : "readwrite",{durability:"strict"});
           const store=tx.objectStore("counters"),old=store.get(id);
           let index;
           tx.oncomplete=()=>{db.close();ok(index)};
           tx.onabort=()=>{db.close();fail(Error("Номер не сохранён. Адрес не создан."))};
           old.onsuccess=()=>{
             const n=old.result??0;
-            if(!Number.isSafeInteger(n)||n<0||n>=0x7fffffff){tx.abort();return}
-            if (readOnly) { index=n; return; }
-            index=Math.max(n,after)+1;
-            store.put(index,id);
+            if(!Number.isSafeInteger(n)||n<0||n>0x7fffffff){tx.abort();return}
+            if (mode==="read") { index=n; return; }
+            index=Math.max(n,after)+(mode==="reserve" ? 1 : 0);
+            if(index>0x7fffffff){tx.abort();return}
+            if(index!==n) store.put(index,id);
           };
         }catch(e){db.close();fail(e)}
       };
@@ -89,7 +97,7 @@ export function inviteCode27(req,d){
     return bytesToHex(sha256(requestBytes(req,d))).slice(0,32);
 }
 // Experimental authenticated-encryption envelope. Verify the invitation and address via an
-// independent channel. The two signatures establish control of the one-time address only.
+// independent channel. The two signatures establish control of the separate address only.
 async function messageKey(dh,ss,ad){
     const combined=concatBytes(ss,dh);
     let k;
@@ -138,10 +146,20 @@ export async function open27(d,inv,answer){
 // A page request and one certificate per non-empty height, independent of the
 // receiving addresses. Incomplete pages never establish a zero balance.
 // This is an inclusion check. Public block listing does not prove completeness.
+// A validator update is a populated height, but never a payment. Only
+// advance past it after authenticating the exact public block and its QC.
+export function isCertifiedRotation(envelope, block, expected) {
+    if (!block.txs.some(t => t.payload !== undefined)) return false;
+    const origin = checkBlockOrigin({genesis:envelope.proof.genesis, block, certificate:envelope},
+        {...expected, height:block.height});
+    requireOK(origin.mode === "quorum" && origin.operation === "rotation");
+    return true;
+}
+
 export function recordFromHeight(envelope, block, tx) {
     const {proof,height}=envelope;
     requireOK(height===block.height && proof?.format==="round21-v1" &&
-        typeof proof.value==="string" && proof.value.length<=512*1024);
+        typeof proof.value==="string" && proof.value.length<=MAX_ROUND_BYTES);
     return {txid:tx.id,height,from:tx.from,to:tx.to,amount:tx.amount,
         nonce:tx.nonce,timestamp_ms:block.timestamp_ms,proof};
 }
@@ -198,7 +216,8 @@ export async function scan27({chain,root,domain,chainId,first,last,from,to,seat,
                 await pace();
                 const envelope=await chain.blockProof(h);
                 requireOK(current());
-                for(const tx of b.txs){
+                const rotation=isCertifiedRotation(envelope,b,{chain:chainId,domain,seat});
+                for(const tx of rotation ? [] : b.txs){
                     requireOK(/^[a-f0-9]{64}$/.test(tx.id)&&!seen.has(tx.id));
                     const record=recordFromHeight(envelope,b,tx);
                     const q=verifyFinality(record,{chain:chainId,domain,txid:tx.id,height:h,seat});

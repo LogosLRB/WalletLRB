@@ -7,7 +7,9 @@ import { liveHead37, localStealth37 } from "../../local_stealth37.js";
 import { receiverRid } from "../receiverRid.js";
 import { lastIssued27, address27, dispose27, reserve27, invite27, inviteCode27, seal27, open27, scan27, recentWindow45, matchReceipt28 } from "../../stealth27.js";
 import { inspectRounds49, roundMessage49 } from "../../roundView49.js";
+import { parseBlockHeight } from "../../uint.js";
 import { Send } from "./Send.js";
+import { KheD } from "../KheD.js";
 
 const integer = (v, min = 1) => {
     if (!/^(0|[1-9][0-9]{0,14})$/.test(v) || Number(v) < min)
@@ -226,7 +228,11 @@ export function StealthD() {
         const seat = pin === undefined && at === undefined ? null : { pin, activation:Number(at) };
         const range = { first:integer(first), last:integer(last) };
         const latest = net.local && !from && !to;
-        if (!latest) { range.from = integer(from); range.to = integer(to); }
+        if (!latest) {
+            range.from = parseBlockHeight(from);
+            range.to = parseBlockHeight(to);
+            if (range.from === null || range.to === null) throw Error("Укажите допустимые высоты блоков.");
+        }
         const head = await liveHead37(chain, session, valid);
         if (!valid()) return;
         if (latest) {
@@ -246,30 +252,31 @@ export function StealthD() {
             throw Error("Поиск не завершён. Блоки или доказательства недоступны либо не прошли проверку."); }
     });
     const warn = html`<${Notice} kind="warn">Опытный режим · только тестовые LGN. Видны отправитель,
-        разовый адрес, сумма, время и последующие расходы. Запросы к серверу могут связать адреса.
-        Сверьте полный адрес с получателем по независимому каналу. Не используйте его повторно.<//>`;
+        отдельный адрес, сумма, время и последующие расходы. Запросы к серверу могут связать адреса.
+        Сверьте полный адрес с получателем по независимому каналу. Адрес можно использовать повторно, но это связывает платежи.<//>`;
     if (pay && net.local) return html`<div class="screen">${warn}
-        <${Card} title="Разовый адрес проверен">
+        <${Card} title="Отдельный адрес проверен">
             <code class="rid-full">${pay}</code>
             <${CopyPill} text=${pay} label="Скопировать адрес" />
-            <p>Проверено владение ключами разового адреса. Сверьте адрес с получателем.
+            <p>Проверено владение ключами отдельного адреса. Сверьте адрес с получателем.
             Основной счёт не запрашивался. Для платежа с него нужен обычный режим.</p>
         <//>
     </div>`;
     if (spend || pay) return html`<div class="screen">${warn}
-        ${pay && html`<p>Проверено владение ключами разового адреса. Личность собеседника нужно сверить отдельно. При отправке узел увидит ваш адрес и запрос баланса.</p>
+        ${pay && html`<p>Проверено владение ключами отдельного адреса. Личность собеседника нужно сверить отдельно. При отправке узел увидит ваш адрес и запрос баланса.</p>
             <code class="rid-full">${pay}</code>`}
         <${Send} single=${spend} initialRecipient=${pay} />
     </div>`;
     return html`<div class="screen">
-        <${Card} title="Стелс-RID">
-            <p>Получатель создаёт один RID на каждый перевод. Отправитель вставляет его в обычную форму, указывает сумму и подтверждает.</p>
+        <${Card} title="Стелс-RID · многоразовый код lrbs1_">
+            <p>Для каждого перевода лучше создать новый RID. Отправитель вставляет его в обычную форму, указывает сумму и подтверждает.</p>
             <p>В блокчейне публичны адреса отправителя и получателя, сумма и время. Один RID всегда ведёт на один адрес.
-                Повторные поступления на него можно связать. Разовый счёт имеет отдельный баланс.</p>
+                Сеть допускает повторные зачисления на этот обычный адрес lrbpq2_. Их можно связать.
+                Для одного зачисления выберите KHE (lrbpq2_once_) ниже.</p>
             ${counter === null && html`<p role="status">Проверяем нумерацию на этом устройстве…</p>`}
             ${counter === -1 && html`<${Notice} kind="error">Хранилище недоступно. Новый адрес не создан.<//>`}
             ${counter === 0 && !cursor && html`
-                <p>На этом устройстве нет истории выдачи. Если уже получали разовый адрес, укажите последний номер в дополнительных настройках. Выдавайте адреса только на одном устройстве.</p>
+                <p>На этом устройстве нет истории выдачи. Если уже получали отдельный адрес, укажите последний номер в дополнительных настройках. Выдавайте адреса только на одном устройстве.</p>
                 <${Button} disabled=${busy} kind="secondary" onClick=${() => setCursor("0")}>Впервые на этом кошельке<//>`}
             ${counter !== null && counter >= 0 && cursor && html`
                 <${Button} disabled=${busy || !!question} onClick=${quickIssue}>${ticket?.quick ? "Создать новый стелс-RID" : "Создать стелс-RID"}<//>`}
@@ -281,16 +288,16 @@ export function StealthD() {
                 : html`<p role="status" data-once="copied">Стелс-RID № ${ticket.index} скопирован. Отправьте его только одному человеку.
                     Для следующего перевода создайте и скопируйте новый RID. Старый остаётся в буфере обмена до замены.</p>`}
                 <p>Сохраните номер ${ticket.index} для восстановления.</p>
-                <details><summary>Разовый адрес в блоке</summary><code class="rid-full">${ticket.address}</code></details>
+                <details><summary>Отдельный адрес в блоке</summary><code class="rid-full">${ticket.address}</code></details>
                 <p>При открытии счёта узел увидит запрос баланса этого адреса.</p>
-                <${Button} disabled=${busy} kind="secondary" onClick=${openAccount}>Открыть разовый счёт<//>`}
+                <${Button} disabled=${busy} kind="secondary" onClick=${openAccount}>Открыть отдельный счёт<//>`}
             ${counter > 0 && !ticket && html`<p>Сохраните последний номер ${counter} для восстановления. Выдавайте адреса с одного устройства.</p>
                 <${Button} disabled=${busy} kind="secondary" onClick=${run(() => {
                     setIndex(String(counter));
                     setTicket({ index:counter, address:address27(session.secrets,domain,counter), previous:true });
                 })}>Показать последний счёт · № ${counter}<//>`}
             ${ticket?.previous && html`<p>Счёт № ${ticket.index}. Запрос баланса будет виден узлу.</p>
-                <${Button} disabled=${busy} kind="secondary" onClick=${openAccount}>Открыть разовый счёт<//>`}
+                <${Button} disabled=${busy} kind="secondary" onClick=${openAccount}>Открыть отдельный счёт<//>`}
             ${counter > 0 && html`
                 <${Button} kind="secondary" disabled=${busy} onClick=${recentSearch(null)}>Проверить поступления<//>
                 <p>Проверим на устройстве до 32 последних номеров и 32 блоков. Сервер увидит ваш IP и запрошенные блоки. Номера адресов и совпадения останутся на устройстве.</p>
@@ -313,9 +320,10 @@ export function StealthD() {
                 </div>`}`}
             ${error && html`<${Notice} kind="error">${error}<//>`}
         <//>
+        <${KheD} chain=${chain} session=${session} domain=${domain} counter=${counter} setCounter=${setCounter} />
         <details class="once-more">
         <summary>Дополнительно · обмен, восстановление и квитанции</summary>
-        <${Card} title="Разовый адрес">${warn}
+        <${Card} title="Отдельный адрес">${warn}
             ${net.local && html`<p>Локальный режим. Выдача и восстановление адреса, обмен реквизитами
                 и проверка файла проходят без запросов к API. Поиск по сети, открытие счёта для отправки
                 и переход на основной счёт требуют подключения. Переводы в блокчейне публичны.</p>`}
@@ -326,7 +334,7 @@ export function StealthD() {
             ${input("Последний выданный номер (0 только для нового кошелька)", cursor, setCursor, busy)}
             ${message("Запрос отправителя (по желанию)", question, setQuestion, busy)}
             <${Button} disabled=${busy || !cursor} onClick=${issue}>Выдать новый адрес<//>
-            ${ticket && !ticket.quick && !ticket.previous && html`<p>Разовый адрес № ${ticket.index}</p>
+            ${ticket && !ticket.quick && !ticket.previous && html`<p>Отдельный адрес № ${ticket.index}</p>
                 ${ticket.code && html`<p>Код запроса <code class="rid-full">${ticket.code}</code></p>`}
                 <code class="rid-full" data-once="address">${ticket.address}</code>
                 ${response ? message("Зашифрованный ответ",response,null,false) :
@@ -359,7 +367,7 @@ export function StealthD() {
                 <input type="file" accept=".json,application/json" data-once="receipt" disabled=${busy}
                     onChange=${inspect} /></label>
             ${receipt && html`<p role="status" data-once="checked">
-                ${receipt.match===null ? "Квитанция действительна. Совпадений нет" : "Подтверждён перевод на разовый адрес № "+receipt.match}
+                ${receipt.match===null ? "Квитанция действительна. Совпадений нет" : "Подтверждён перевод на отдельный адрес № "+receipt.match}
                 · номера ${receipt.first}–${receipt.last} · блок ${receipt.height} · ${formatLgn(receipt.amount)}
                 <code class="rid-full">${receipt.txid}</code></p>`}
             <p>Для поиска по сети укажите диапазон блоков.

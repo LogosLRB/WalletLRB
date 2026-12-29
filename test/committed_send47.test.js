@@ -3,6 +3,7 @@ import { expect, it, vi, afterEach } from "vitest";
 import { generateMnemonic, secretsFromMnemonic } from "../src/derive.js";
 import { committedPaymentRid, ridFromEd25519Pub } from "../src/tx.js";
 import { address27 } from "../src/stealth27.js";
+import { receipt51 } from "../src/receipt51.js";
 import { stealthRid, readStealthRid } from "../src/once44.js";
 import { checkSignedPayment } from "../src/payment_policy.js";
 import { computeTxId } from "../src/canonical.js";
@@ -50,6 +51,21 @@ it("sends a recipient-issued RID from the funded committed account with both ver
     await expect(sendStealthValue(chain, sender, options)).rejects.toThrow();
     expect(chain.submitTxFull).toHaveBeenCalledTimes(1);
 });
+it("sends to a network-bound KHE recipient through the committed Send path", async () => {
+    const chain = rpc(), to = receipt51(receiver, domain, 51);
+    const strict = { from, amount: 1000000, confirmedDomain: domain, requireSingleCredit: true };
+    await expect(sendCommittedValue(chain, sender, { ...strict, to: address(6) })).rejects.toThrow("KHE");
+    await expect(sendStealthValue(chain, sender, { ...strict, ...params(6) })).rejects.toThrow("KHE");
+    await expect(sendCommittedValue(chain, sender, { ...strict, to: receipt51(receiver, "aa".repeat(32), 51) })).rejects.toThrow();
+    expect(chain.submitTxFull).not.toHaveBeenCalled();
+    await sendCommittedValue(chain, sender, { ...strict, to });
+    const body = chain.submitTxFull.mock.calls[0][0];
+    expect(body.to).toBe(to);
+    checkSignedPayment(body, { from, to, amount:1000000, nonce:5, fee:783 }, domain);
+    await expect(sendCommittedValue(chain, sender, {
+        from, to, amount: 1, confirmedDomain: "ee".repeat(32),
+    })).rejects.toThrow();
+});
 it("never falls back to legacy addresses, registry or another network", async () => {
     const chain = rpc(), opts = params(2);
     for (const bad of [{to:address(3)}, {recipient_rid:from}, {hybrid:false},
@@ -81,7 +97,7 @@ it("waits until the dispatch is saved before sending; a failed save sends nothin
         onDispatch: async () => { throw new Error("quota"); } })).rejects.toThrow("quota");
     expect(chain.submitTxFull).toHaveBeenCalledTimes(1);
 });
-it("retains a one-time destination across senders even after an unknown transport outcome", async () => {
+it("retains a browser reservation across senders even after an unknown transport outcome", async () => {
     const chain=rpc(), opts=params(930);
     chain.submitTxFull.mockRejectedValueOnce(Error("no receipt"));
     await expect(sendStealthValue(chain,sender,opts)).rejects.toThrow("no receipt");

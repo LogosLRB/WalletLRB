@@ -19,6 +19,7 @@ import { asU64, asJsonU64 } from "./uint.js";
 import bs58 from "bs58";
 import { blake3 } from "@noble/hashes/blake3";
 import { ed25519 } from "@noble/curves/ed25519";
+import { address51, isReceipt51, oncePrefix } from "./address51.js";
 
 import { canonicalForSigning, computeTxId, pqPkCommitment } from "./canonical.js";
 import { sign as edSign } from "./crypto/ed25519.js";
@@ -282,6 +283,10 @@ export function signLgnTransferV559({
     if (networkDomain != null && (!from.startsWith(committedAddressPrefix) || !wantPq)) {
         throw new Error("Bound payments require a committed address and both signatures");
     }
+    if ((from.startsWith(oncePrefix) || to.startsWith(oncePrefix)) &&
+        (!wantPq || from === to || !isBoundPaymentRid(from, networkDomain) || !isBoundPaymentRid(to, networkDomain))) {
+        throw new Error("Invalid one-use payment address or network");
+    }
     const pqPkBytes = wantPq ? mlDsaPk : new Uint8Array();
 
     // Canonical-view shape for canonicalForSigning (no stealth_meta,
@@ -360,11 +365,23 @@ export function isCommittedPaymentRid(address) {
     return data.subarray(32).every((byte, index) => byte === checksum[index]);
 }
 
+// Only direct payments support KHE. Registration, shielded exits and lrbs1_
+// must still use the ordinary committed address validator.
+export function isBoundPaymentRid(address, domain) {
+    return typeof address === "string" && address.startsWith(oncePrefix)
+        ? isReceipt51(address, domain) : isCommittedPaymentRid(address);
+}
+
+export function matchesPaymentSender(from, ed, pq, domain) {
+    return typeof from === "string" && from === (from.startsWith(oncePrefix)
+        ? address51(ed, pq, domain) : committedPaymentRid(ed, pq));
+}
+
 /** Experimental direct transfer body for POST /submit_tx_full. */
 export function signCommittedPayment(fields) {
     const { from, ed25519Seed, mlDsaPk, mlDsaSk } = fields;
     const edPublic = ed25519.getPublicKey(ed25519Seed);
-    if (!(mlDsaSk instanceof Uint8Array) || committedPaymentRid(edPublic, mlDsaPk) !== from) {
+    if (!(mlDsaSk instanceof Uint8Array) || !matchesPaymentSender(from, edPublic, mlDsaPk, fields.networkDomain)) {
         throw new Error("Keys do not match the committed payment address");
     }
     return { ...signLgnTransferV559(fields), ed_pk_hex: bytesToHex(edPublic) };

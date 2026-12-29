@@ -212,12 +212,9 @@ export class ChainClient {
     /**
      * GET /history/:rid?limit=N — array of transfers touching this RID,
      * each `{txid, height, from, to, amount, nonce, ts}` (ts is unix
-     * seconds). The chain returns the most recent first; the wallet
-     * does not assume ordering and re-sorts client-side.
-     *
-     * `opts.limit` is forwarded as a query param; the chain caps this
-     * server-side (silent cap, so a `limit=10000` request just returns
-     * what it has). Default = no limit param sent.
+     * seconds). F4 accepts limit 1–50 with no cursor. Older nodes may
+     * ignore the limit and return early rows. A short list gives no
+     * guarantee of completeness. Default = no limit param sent.
      */
     async history(rid, opts = {}) {
         if (typeof rid !== "string" || rid.length === 0) {
@@ -321,9 +318,8 @@ export class ChainClient {
 
     /**
      * POST /stake/undelegate — start cooldown on the position. Body
-     * shape identical to delegate's; `amount` may be 0 (full-position
-     * unstake) or > 0 (partial). Chain returns `{ok: true,
-     * undelegate_height}`.
+     * signs amount 0 for the entire position. Positive values are rejected.
+     * A confirmed exit returns txid and unlock_at_height. A 202 is pending.
      */
     async stakeUndelegate(body) {
         return await this.#postJson("/stake/undelegate", body);
@@ -331,9 +327,7 @@ export class ChainClient {
 
     /**
      * POST /stake/claim — collect a fully-cooled-down stake. Body
-     * shape identical; `amount` is ignored chain-side (always full
-     * cooldown amount), but kept in the sig canonical for replay
-     * protection.
+     * signs amount 0 with a fresh stake nonce after cooldown.
      */
     async stakeClaim(body) {
         return await this.#postJson("/stake/claim", body);

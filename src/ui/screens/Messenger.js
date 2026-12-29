@@ -72,7 +72,8 @@ export function MessengerAccess({ready, onEnable}) {
         ${ScreenHeader({title:"Включить чат"})}
         <p>Чат использует RID кошелька. По этому адресу видны открытые ключи, регистрация и операции в эксплорере.
         Сервер доставки видит RID получателя и время обращений. Публикация ключей остаётся в истории блокчейна.</p>
-        <p>Кнопка включает доставку до блокировки кошелька.</p>
+        <p>Кнопка включает доставку до блокировки кошелька. Постоянного фонового трафика для маскировки нет.
+        Дополнение запросов не скрывает время активности.</p>
         ${error && Notice({kind:"error",children:error})}
         <${Button} disabled=${!ready} busy=${busy} onClick=${enable}>Подтвердить ключи для доставки<//>
         ${contacts.length > 0 && html`<details><summary>История на этом устройстве</summary>
@@ -154,6 +155,8 @@ export function Messenger() {
                 return;
             }
             const parts = [`decoded ${r.decoded ?? 0}, failed ${r.failed ?? 0}`];
+            if (r.error) parts.push("Не удалось проверить входящие");
+            if (r.ackPending) parts.push("Доставка сохранена, сервер не подтвердил получение квитанции");
             if (r.outbox && r.outbox.tried > 0) {
                 parts.push(`outbox: sent ${r.outbox.sent}, ${r.outbox.still_queued} ждут`);
             }

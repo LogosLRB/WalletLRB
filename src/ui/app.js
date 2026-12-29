@@ -284,7 +284,7 @@ export function App() {
             }}
         />
         <main class="app-main">
-            ${onlyOnce && html`<${Card} title="Только разовые адреса">
+            ${onlyOnce && html`<${Card} title="Отдельные адреса и KHE">
                 <p>При переходе на основной счёт сервер увидит его адрес, запросы баланса и истории.
                     Для нового кошелька также отправится публичная заявка на 100 тестовых LGN.</p>
                 <${Button} kind="secondary" onClick=${() => openPrimaryAccount(app.session)}>

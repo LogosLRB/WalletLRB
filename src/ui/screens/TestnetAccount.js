@@ -1,8 +1,10 @@
+import { supportedFormat } from "../../shielded_format.js";
+import { parseBlockHeight } from "../../uint.js";
 import { IssueStatement, ReceiveStatement } from "../Audit48.js";
-import { verifyHistory } from "../../history44.js";
+import { ACTIVITY_BLOCKS, activityPage, recentPayments, verifyHistory } from "../../history44.js";
 import { WalletUpdate } from "../WalletUpdate.js";
 import { setRoute } from "../router.js";
-import { useEffect, useState } from "preact/hooks";
+import { useEffect, useRef, useState } from "preact/hooks";
 import { html } from "../htm.js";
 import { getAppState, setAppState, useAppState } from "../state.js";
 import { Card, Button, Notice, CopyPill, formatLgn, shortRid } from "../components.js";
@@ -56,7 +58,7 @@ function ReceiveAddresses({ rid, anon }) {
             <div data-testid="receive-open">
                 <code class="rid-full">${rid}</code>
                 <${CopyPill} text=${rid} label="Скопировать обычный адрес" />
-                <p>Для обычных переводов из любого кошелька LOGOS. Сумма и оба адреса будут видны всем.</p>
+                <p>Адрес lrbpq2_ можно использовать повторно. Сумма и оба адреса будут видны всем.</p>
                 <${QrCode} text=${rid} label="QR-код обычного адреса" />
                 <p class="muted small">Код сверки: ${paymentAddressCode(rid)}</p>
             </div>
@@ -92,17 +94,18 @@ function downloadGrant(grant, name = "logos-testnet-grant.json") {
 
 function GrantFile({ view, current }) {
     const [height, setHeight] = useState("");
+    const blockHeight = parseBlockHeight(height);
     const [status, setStatus] = useState(null);
     const [busy, setBusy] = useState(false);
     const confirmed = view.grant?.file ? view.grant : status?.view.head === view.head ? status.grant : null;
     async function read() {
-        if (busy || !current() || !/^[1-9][0-9]{0,14}$/.test(height)) return;
+        if (busy || !current() || blockHeight === null) return;
         setBusy(true);
         setStatus(null);
         let grant = null;
         try {
             grant = await grantAtHeight38(view.chain, { address: view.rid, domain: view.head.payment_network_domain },
-                Number(height), current);
+                blockHeight, current);
         } catch { /* No certificate is a safe failure. */ }
         if (current()) setStatus({ view, grant });
         setBusy(false);
@@ -115,7 +118,7 @@ function GrantFile({ view, current }) {
                 <input inputmode="numeric" autocomplete="off" disabled=${busy} value=${height}
                     onInput=${e => { setHeight(e.currentTarget.value); setStatus(null); }} />
             </label>
-            <${Button} kind="secondary" disabled=${busy || !/^[1-9][0-9]{0,14}$/.test(height)}
+            <${Button} kind="secondary" disabled=${busy || blockHeight === null}
                 onClick=${read}>Проверить выдачу по высоте<//>
             ${status?.view.head === view.head && html`<p role="status">${confirmed?.text ?? "Выдача для этого адреса не подтверждена."}</p>`}`}
         ${confirmed && html`<p>Файл содержит публичный адрес, данные блока и подписи.</p>
@@ -124,7 +127,7 @@ function GrantFile({ view, current }) {
     </details>`;
 }
 
-function PaymentHistory({ view, current, row }) {
+export function PaymentHistory({ view, current, row }) {
     const [busy, checking] = useState(false);
     const [answer, setAnswer] = useState(null);
     const status = answer?.row === row ? answer : null;
@@ -165,6 +168,47 @@ function PaymentHistory({ view, current, row }) {
                 <a href=${"/explorer/#lookup=" + row.txid} rel="noreferrer noopener">${shortRid(row.txid, 10, 10)}</a>`}
         </details>
     </div>`;
+}
+
+export function AccountActivity({view, current}) {
+    const [page, setPage] = useState(null);
+    const [height, setHeight] = useState("");
+    const [busy, setBusy] = useState(false);
+    const [error, fail] = useState(false);
+    const request = useRef(null);
+    useEffect(() => () => { request.current = null; }, [view]);
+    const next = page ? page.start - 1 : Math.min(view.history?.at(-1)?.height ?? view.head.finalized, view.head.finalized);
+    const end = height ? parseBlockHeight(height) : next;
+    async function load() {
+        if (!current() || !end || end > view.head.finalized || request.current) return;
+        const token = request.current = {};
+        const valid = () => request.current === token && current();
+        setBusy(true);
+        fail(false);
+        try {
+            const result = await activityPage(view, end, valid, height ? undefined : page?.previousHash);
+            if (valid()) { setPage(result); setHeight(""); }
+        } catch { if (valid()) fail(true); }
+        finally {
+            if (request.current === token) { request.current = null; setBusy(false); }
+        }
+    }
+    const render = row => html`<${PaymentHistory} view=${view} row=${row} current=${current} key=${row.txid} />`;
+    return html`<p>До 20 переводов из доступной истории. Старый узел может пропускать новые записи. Для подтверждения проверьте подписи.</p>
+        ${!view.history ? "Список недоступен." : view.history.length ? view.history.map(render) : "В списке нет переводов."}
+        <details><summary>Более ранние переводы</summary>
+            <p>Проверяем до ${ACTIVITY_BLOCKS} публичных блоков за запрос. Сервер видит диапазон и IP.
+                Совпадения ищутся на устройстве. Новый диапазон заменяет предыдущий.</p>
+            <label>Последний блок диапазона (до ${view.head.finalized})
+                <input class="field-input" inputmode="numeric" autocomplete="off" disabled=${busy}
+                    placeholder=${String(next || "")} value=${height} onInput=${e => setHeight(e.target.value)} />
+            </label>
+            <${Button} kind="secondary" busy=${busy} disabled=${!end || end > view.head.finalized}
+                onClick=${load}>${height ? "Показать диапазон" : next ? "Предыдущие блоки" : "Достигнут первый блок"}<//>
+            ${error && html`<p role="alert">Диапазон не получен полностью. Повторите запрос или обновите счёт.</p>`}
+            ${page && html`<p role="status">Блоки ${page.start}–${page.end}. Дополнительных переводов в ответе — ${page.items.length}.</p>
+                ${page.items.map(render)}`}
+        </details>`;
 }
 
 // A history entry is an index record. Only a separate node receipt asserts finality.
@@ -212,9 +256,7 @@ export function TestnetAccount({ receive }) {
             if (receive) return;
             const rows = await chain.history(rid, { limit: 20 }).catch(() => null);
             if (!current()) return;
-            const history = Array.isArray(rows) && rows.every(row =>
-                (row.from === rid || row.to === rid) && /^[a-f0-9]{64}$/.test(row.txid) &&
-                Number.isSafeInteger(row.amount) && row.amount > 0) ? rows : null;
+            const history = recentPayments(rows, rid, head.payment_network_domain);
             show({ ...view, history });
         })().catch(e => {
             if (!current()) return;
@@ -245,7 +287,7 @@ export function TestnetAccount({ receive }) {
                     <div class="balance-box" data-testid="balance-open">
                         <span class="balance-label">Открытый</span>
                         <div class="balance-headline"><span class="balance-amount">${formatLgn(data.balance.balance)}</span></div>
-                        <small class="muted">Обычные переводы: сумма и адреса видны всем.</small>
+                        <small class="muted">Обычный адрес lrbpq2_ многоразовый. Сумма и адреса видны всем.</small>
                     </div>
                     <${AnonBalance} anon=${anon} />
                 </div>
@@ -276,18 +318,16 @@ export function TestnetAccount({ receive }) {
                 </details>
             `}
             ${import.meta.env?.VITE_LOGOS_STEALTH27 === "1" && html`
-                <${Button} kind="secondary" onClick=${() => setRoute("/stealth")}>Стелс-RID · разовый адрес<//>
+                <${Button} kind="secondary" onClick=${() => setRoute("/stealth")}>Код lrbs1_ и адрес KHE<//>
             `}
-            ${import.meta.env?.VITE_LOGOS_SHIELDED50 === "1" && data?.head?.shielded?.format === "shielded50-v1" && html`
+            ${import.meta.env?.VITE_LOGOS_SHIELDED50 === "1" && supportedFormat(data?.head?.shielded?.format) && html`
                 <${Button} kind="secondary" onClick=${() => setRoute("/shielded")}>Анонимный баланс: пополнить или вывести<//>
             `}
             <${Button} kind="secondary" disabled=${!!progress} onClick=${reload}>Обновить<//>
         <//>
-        ${data && !receive && html`<${Card} title="Последние переводы">
+        ${data && !receive && html`<${Card} title="История переводов">
             <${ReceiveStatement} current=${sameAccount} />
-            ${!data.history ? "История временно недоступна." : !data.history.length ? "Переводов пока нет." :
-                data.history.map(row => html`<${PaymentHistory} view=${data} row=${row}
-                    current=${sameAccount} key=${row.txid} />`)}
+            <${AccountActivity} view=${data} current=${sameAccount} key=${seq + ":" + data.rid + ":" + !!data.history} />
         <//>`}
     </div>`;
 }

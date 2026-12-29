@@ -79,7 +79,7 @@ export class SubmitRefusedError extends StealthSendError {
  */
 export async function sendLegacyRegistryValue(chain, senderSecrets, opts) {
     if (import.meta.env?.VITE_LOGOS_TESTNET21 === "1" || chain?.paymentNetworkDomain || /^(lrbs1_|lrbpq2_)/.test(opts?.recipient_rid ?? ""))
-        throw new Error("Для Testnet D используйте разовый стелс-RID.");
+        throw new Error("Для Testnet D используйте стелс-RID.");
     if (senderSecrets == null || !senderSecrets.ed25519Seed) {
         throw new TypeError("sendLegacyRegistryValue: senderSecrets.ed25519Seed required");
     }

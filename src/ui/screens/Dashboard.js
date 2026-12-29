@@ -111,7 +111,7 @@ export function Dashboard() {
                 try {
                     const items = await app.chain.history(rid, { limit: 20 });
                     if (current()) {
-                        setHistory(Array.isArray(items) ? items : []);
+                        setHistory(Array.isArray(items) ? items.slice(0,20) : []);
                         setHistLegacy(true);
                     }
                 } catch (legacyError) {
@@ -215,7 +215,7 @@ export function Dashboard() {
             ${histErr
                 ? html`<${Notice} kind="error">${histErr}<//>`
                 : null}
-            ${histLegacy ? html`<${Notice} kind="warn">Узел отдаёт только последние записи без признака полной истории.<//>` : null}
+            ${histLegacy ? html`<${Notice} kind="warn">Показано до 20 последних записей. Полная история на этом узле недоступна.<//>` : null}
             ${!histErr && history != null && history.length === 0
                 ? html`<p class="muted">История пуста</p>`
                 : null}

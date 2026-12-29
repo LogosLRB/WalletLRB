@@ -1,6 +1,8 @@
 // Four-seat LOGOS Testnet21 only. Neither endpoint responses nor a
 // certificate may choose the release pin. No key material or node access is
 // needed to verify a downloaded receipt. This does not replay account state.
+import { V1, supportedFormat, isRoundGenesis, roundRules, MAX_ROUND_BYTES } from "./shielded_format.js";
+import { shieldedWire } from "./shielded_wire.js";
 import { registrationMessage, campaign, micro } from "./grant_message.js";
 import { blake3 } from "@noble/hashes/blake3";
 import { bytesToHex, hexToBytes } from "@noble/hashes/utils";
@@ -8,7 +10,8 @@ import { ed25519 } from "@noble/curves/ed25519";
 import { verify as verifyPq } from "./crypto/ml_dsa.js";
 import { PQ_PK_BYTES, PQ_SIG_BYTES } from "./crypto/constants.js";
 import { canonicalForSigning, computeTxId } from "./canonical.js";
-import { committedPaymentRid, isCommittedPaymentRid } from "./tx.js";
+import { committedPaymentRid, isCommittedPaymentRid, isBoundPaymentRid, matchesPaymentSender, ridFromEd25519Pub } from "./tx.js";
+import { oncePrefix } from "./address51.js";
 
 const utf8 = new TextEncoder();
 const hash = text => blake3(utf8.encode(text));
@@ -26,7 +29,7 @@ function hex(v, size) {
     return hexToBytes(v);
 }
 function wire(text, max) {
-    check(typeof text === "string" && text.length <= max);
+    check(typeof text === "string" && text.length <= max && utf8.encode(text).length <= max);
     const v = JSON.parse(text);
     // The Rust round hashes use ordered serde_json. Reject any data loss on
     // parsing, duplicate fields, alternate encodings and rounded integers.
@@ -95,16 +98,37 @@ function seatPolicy(raw, trusted, height, domain, members, committee, feed) {
     return pin;
 }
 
+// The authenticated genesis supplies the activation heights. The node still
+// enforces prior credits across blocks and all other account state rules.
+function checkPaymentBatch(txs, domain, height, protocol) {
+    const credits = new Set();
+    for (const tx of txs) {
+        const sender = tx.from.startsWith(oncePrefix);
+        const recipient = tx.to.startsWith(oncePrefix);
+        if (protocol?.private_mode_from != null && height >= protocol.private_mode_from) check(sender);
+        if (!sender && !recipient) continue;
+        if (protocol) {
+            const start = protocol.one_use_address_from;
+            check(natural(start) && start > 0 && height >= start);
+        }
+        check(tx.network_domain === domain && isBoundPaymentRid(tx.from, domain) && isBoundPaymentRid(tx.to, domain));
+        if (recipient) {
+            check(!credits.has(tx.to));
+            credits.add(tx.to);
+        }
+    }
+}
+
 function verifySignedFields(tx, txid, domain, record) {
     check(tx.network_domain === domain && tx.from === record.from && tx.to === record.to &&
         tx.amount === record.amount && tx.nonce === record.nonce && tx.from !== tx.to &&
-        isCommittedPaymentRid(tx.to) && tx.bundle_verified === false &&
+        isBoundPaymentRid(tx.to, domain) && tx.bundle_verified === false &&
         natural(tx.amount) && tx.amount > 0 && natural(tx.nonce) && tx.nonce > 0 &&
         (tx.fee === 0 || tx.fee === 783) && tx.stealth_meta == null && tx.payload == null);
     const ed = bytes(tx.public_key, 32);
     const pq = hex(tx.pq_public_key, PQ_PK_BYTES);
     const body = { ...tx, pq_public_key: pq };
-    check(committedPaymentRid(ed, pq) === tx.from && computeTxId(body) === txid);
+    check(matchesPaymentSender(tx.from, ed, pq, domain) && computeTxId(body) === txid);
     dual(canonicalForSigning(body), ed, pq, bytes(tx.signature, 64), hex(tx.pq_signature, PQ_SIG_BYTES));
 }
 
@@ -118,81 +142,33 @@ export function checkPaymentSignatures(tx) {
     } catch { return false; }
 }
 
-// LRB50 candidate: a shielded round carries only public operation data (no amounts beyond pub_in/pub_out).
-const OP50 = "anchor,cm,enc,fee,nf,proof,pub_in,pub_out,recipient";
-function shieldedOps50(list) {
+// Certificates authenticate inclusion. Check the same operation encoding as
+// submission, then expose only the public summary. The node verifies the STARK.
+function shieldedOps50(list, format, rules) {
     check(Array.isArray(list) && list.length >= 1 && list.length <= 2);
-    return list.map(op => {
-        const keys = Object.keys(op).sort();
-        check(keys.join() === OP50 || keys.join() === OP50.replace(",recipient", ""));
-        check(id(op.anchor) && Array.isArray(op.nf) && op.nf.length === 2 && op.nf.every(id) &&
-            Array.isArray(op.cm) && op.cm.length === 2 && op.cm.every(id) && op.fee === 783 &&
-            natural(op.pub_in) && natural(op.pub_out) && !(op.pub_in > 0 && op.pub_out > 0) &&
-            (op.pub_out > 0) === (op.recipient !== undefined) &&
-            (op.recipient === undefined || isCommittedPaymentRid(op.recipient)) &&
-            Array.isArray(op.enc) && op.enc.length === 2 && op.enc.every(e => typeof e === "string" && e.length === 1640) &&
-            typeof op.proof === "string" && op.proof.length <= 240000);
+    const seen = new Set();
+    return list.map(item => {
+        const op = shieldedWire(item);
+        check((op.format ?? V1) === format &&
+            (format === rules.format || (rules.grace && format === V1 && op.pub_in > 0)));
+        for (const nf of op.nf) {
+            check(!seen.has(nf));
+            seen.add(nf);
+        }
         return Object.freeze({ kind: op.pub_in > 0 ? "shield" : op.pub_out > 0 ? "unshield" : "transfer",
             nf: op.nf, cm: op.cm, pub_in: op.pub_in, pub_out: op.pub_out, fee: op.fee, recipient: op.recipient ?? null });
     });
 }
 
-function verify(record, expected, registration = false) {
-    const shielded = registration === "shielded50";
-    if (shielded) registration = false;
-    const { txid, domain, chain, height } = expected;
-    check((registration ? isCommittedPaymentRid(expected.rid) : shielded ? txid === undefined : id(txid)) && id(domain) && typeof chain === "string" &&
-        /^logos-lrb21-test-[0-9a-f]{32}$/.test(chain) && natural(height) && height > 0);
-    check((registration || shielded ? record.txid === undefined : record.txid === txid) && record.height === height);
-    const { format, genesis, value, votes } = record.proof;
-    check(format === (registration ? "registration33-v1" : shielded ? "shielded50-v1" : "round21-v1") && Array.isArray(votes) && votes.length >= 3 && votes.length <= 4);
-    if (registration || shielded) {
-        const fields = (item, names) => Object.keys(item).sort().join() === names;
-        check(fields(record, "height,proof") && fields(record.proof, "format,genesis,value,votes"));
-        for (const vote of votes) check(fields(vote, "round,sig,step,value,voter") && fields(vote.sig, "ed,ml"));
-    }
-    const profile = wire(genesis, 192 * 1024);
-    check(bytesToHex(hash(genesis)) === domain && Array.isArray(profile) && profile.length === 10);
-    const [tag, rule, allocation, members, feed, payer, online, count, batch, target] = profile;
-    check(tag === "LOGOS/TESTNET21/GENESIS/v1" && rule === "4/3+dual-from-1" &&
-        allocation.chain_id === chain && online === true && count === 0 && target === 0 &&
-        natural(batch) && batch >= 1 && batch <= 16 && isCommittedPaymentRid(payer) &&
-        Array.isArray(members) && members.length === 4 && allocation.validators.length === 4 &&
-        feed.treasury == null && feed.sources.length === 4);
-    const committee = members.map(({ed, ml}, i) => {
-        const classical = bytes(ed, 32);
-        const pq = bytes(ml, PQ_PK_BYTES);
-        check(bytesToHex(classical) === allocation.validators[i].pubkey_hex);
-        return { classical, pq };
-    });
-    for (const key of ["classical", "pq"]) check(new Set(committee.map(m => bytesToHex(m[key]))).size === 4);
-    const plan = seatPolicy(record.proof.handoff, expected.seat, height, domain, members, committee, feed);
-    const proposal = wire(value, 512 * 1024);
-    const b = proposal.block;
-    check(b.height === height && id(b.block_hash) && typeof b.prev_hash === "string" &&
-        (height === 1 || id(b.prev_hash)) && proposal.treasury == null &&
-        Array.isArray(b.txs) && (registration || shielded ? b.txs.length === 0 : b.txs.length > 0) && b.txs.length <= batch &&
-        natural(b.timestamp_ms) && (registration || shielded || record.timestamp_ms === b.timestamp_ms));
-    let tx, ops;
-    if (shielded) {
-        check(proposal.registration === undefined && !plan &&
-            Object.keys(proposal).sort().join() === "block,observations,shielded");
-        ops = shieldedOps50(proposal.shielded);
-    } else if (registration) {
-        const g = proposal.registration;
-        check(g && Object.keys(g).sort().join() === "campaign,domain,ed,ml,pq,rid,sig" &&
-            g.domain === domain && g.campaign === campaign && g.rid === expected.rid && !plan);
-        const ed = hex(g.ed, 32);
-        const ml = hex(g.ml, PQ_PK_BYTES);
-        check(committedPaymentRid(ed, ml) === g.rid);
-        dual(registrationMessage(domain, g.rid), ed, ml, hex(g.sig, 64), hex(g.pq, PQ_SIG_BYTES));
-    } else {
-        check(proposal.registration === undefined && proposal.shielded === undefined);
-        const matches = b.txs.filter(t => t.id === txid);
-        check(matches.length === 1);
-        tx = matches[0];
-        verifySignedFields(tx, txid, domain, record);
-    }
+function fields(item, names) {
+    const keys = names.split(",");
+    return item && typeof item === "object" && !Array.isArray(item) &&
+        Object.keys(item).length === keys.length && keys.every(k => Object.hasOwn(item, k));
+}
+
+function quorum({value, votes}, b, domain, members, committee, feed, plan = null) {
+    check(Array.isArray(votes) && votes.length >= 3 && votes.length <= 4);
+    const height = b.height;
     const epoch = Math.floor(height / 233);
     const contextBody = [plan ? "LOGOS/TESTNET25/ROUNDS/v1" : "LOGOS/LAB12/ROUND",
         Array.from(hexToBytes(domain)), members, feed, epoch, height, b.prev_hash];
@@ -203,6 +179,7 @@ function verify(record, expected, registration = false) {
     const round = votes[0].round;
     check(natural(round));
     for (const v of votes) {
+        check(fields(v, "round,sig,step,value,voter") && fields(v.sig, "ed,ml"));
         check(natural(v.voter) && v.voter < 4 && !seen.has(v.voter) && v.round === round &&
             v.step === "Precommit" && encode(v.value) === encode(digest));
         seen.add(v.voter);
@@ -210,11 +187,158 @@ function verify(record, expected, registration = false) {
         const message = utf8.encode(encode([context, round, "Precommit", digest, v.voter]));
         dual(message, classical, pq, bytes(v.sig.ed, 64), bytes(v.sig.ml, PQ_SIG_BYTES), true);
     }
-    if (registration) return { verified: true, height, rid: expected.rid, micro,
-        round, block: b.block_hash, voters: [...seen] };
-    if (shielded) return { verified: true, height, round, block: b.block_hash, voters: [...seen], shielded: Object.freeze(ops) };
-    return { verified: true, height, txid, round, block: b.block_hash, voters: [...seen],
-        from: tx.from, to: tx.to, amount: tx.amount, nonce: tx.nonce };
+    return { round, voters: [...seen] };
+}
+
+// Mirrors Rounds::check_validator_rotation. The service transaction has no
+// payment domain. The precommit context binds its inclusion to this network.
+function rotation(proposal, committee, feed) {
+    const {block:b} = proposal;
+    check(fields(proposal, "block,observations") && Array.isArray(proposal.observations) &&
+        Array.isArray(b.txs) && b.txs.length === 1);
+    const t = b.txs[0];
+    check(fields(t, "amount,bundle_verified,fee,from,id,nonce,payload,pq_public_key,pq_signature,public_key,signature,to") &&
+        fields(t.payload, "kind,pq_pubkey") && t.payload.kind === "AddPqPubkey" &&
+        t.from === t.to && natural(t.nonce) && t.nonce > 0 && t.amount === 0 && t.fee === 0 &&
+        t.bundle_verified === false && id(t.id));
+    const ed = bytes(t.public_key, 32);
+    const seat = committee.findIndex(m => bytesToHex(m.classical) === bytesToHex(ed));
+    check(seat >= 0 && t.from === ridFromEd25519Pub(ed));
+    const {pq} = committee[seat];
+    const next = hex(t.payload.pq_pubkey, PQ_PK_BYTES);
+    const encoded = encode([...next]);
+    check(t.pq_public_key === bytesToHex(pq) && computeTxId(t) === t.id &&
+        !committee.some(m => bytesToHex(m.pq) === t.payload.pq_pubkey) &&
+        !feed.sources.some(s => encode(s.id.ml) === encoded));
+    dual(canonicalForSigning(t), ed, pq, bytes(t.signature, 64), hex(t.pq_signature, PQ_SIG_BYTES));
+    return {seat, next};
+}
+
+// Never accept a key list supplied by the relay. Each prior QC authenticates
+// the exact replacement under the committee *before* that height.
+function replayRotations(history, profile, committee, domain, block) {
+    if (history === undefined) return;
+    check(Array.isArray(history) && history.length > 0 && utf8.encode(encode(history)).length <= MAX_ROUND_BYTES);
+    const [,,,members,feed] = profile;
+    let previous;
+    for (const entry of history) {
+        check(fields(entry, "value,votes"));
+        const proposal = wire(entry.value, MAX_ROUND_BYTES);
+        const b = proposal.block;
+        check(natural(b.height) && b.height > (previous?.height ?? 0) && b.height < block.height &&
+            id(b.block_hash) && typeof b.prev_hash === "string" && (b.height === 1 || id(b.prev_hash)) &&
+            utf8.encode(entry.value).length <= roundRules(profile, b.height).bytes);
+        if (previous?.height === b.height - 1) check(previous.block_hash === b.prev_hash);
+        const {seat, next} = rotation(proposal, committee, feed);
+        quorum(entry, b, domain, members, committee, feed);
+        members[seat].ml = [...next];
+        committee[seat].pq = next;
+        previous = b;
+    }
+    if (previous.height === block.height - 1) check(previous.block_hash === block.prev_hash);
+}
+
+// Also used by the legacy author-only path, which has no rotation evidence.
+export function genesisCommittee(genesis, {domain, chain, height}) {
+    check(id(domain) && typeof chain === "string" && /^logos-lrb21-test-[0-9a-f]{32}$/.test(chain) &&
+        natural(height) && height > 0);
+    const profile = wire(genesis, 192 * 1024);
+    check(bytesToHex(hash(genesis)) === domain && Array.isArray(profile) && profile.length === 10);
+    const rules = roundRules(profile, height);
+    const [, rule, allocation, members, feed, payer, online, count, , target] = profile;
+    check(isRoundGenesis(profile) && rule === "4/3+dual-from-1" &&
+        allocation.chain_id === chain && online === true && count === 0 && target === 0 &&
+        isCommittedPaymentRid(payer) &&
+        Array.isArray(members) && members.length === 4 && allocation.validators.length === 4 &&
+        feed.treasury == null && feed.sources.length === 4);
+    const committee = members.map(({ed, ml}, i) => {
+        const classical = bytes(ed, 32);
+        const pq = bytes(ml, PQ_PK_BYTES);
+        check(bytesToHex(classical) === allocation.validators[i].pubkey_hex);
+        return { classical, pq };
+    });
+    for (const key of ["classical", "pq"]) check(new Set(committee.map(m => bytesToHex(m[key]))).size === 4);
+    return {profile, committee, rules};
+}
+
+function verify(record, expected, mode = "payment") {
+    const {txid, domain, height} = expected;
+    const {format, genesis, value, rotations} = record.proof;
+    const full = mode === "round";
+    const registration = format === "registration33-v1";
+    const shielded = supportedFormat(format);
+    const empty = format === "round49-empty-v1";
+    check(record.height === height);
+    if (full) check(registration || shielded || empty || format === "round21-v1");
+    else if (mode === "registration") check(registration && isCommittedPaymentRid(expected.rid));
+    else if (mode === "shielded") check(shielded);
+    else check(format === "round21-v1" && id(txid) && record.txid === txid);
+    if (registration || shielded || empty) {
+        check(fields(record, "height,proof") && fields(record.proof, rotations === undefined ?
+            "format,genesis,value,votes" : "format,genesis,rotations,value,votes"));
+    }
+    const {profile, committee, rules} = genesisCommittee(genesis, expected);
+    const [,,,members,feed] = profile;
+    const proposal = wire(value, rules.bytes);
+    const b = proposal.block;
+    check(b.height === height && id(b.block_hash) && typeof b.prev_hash === "string" &&
+        (height === 1 || id(b.prev_hash)) && proposal.treasury == null &&
+        Array.isArray(b.txs) && (registration || shielded || empty ? b.txs.length === 0 : b.txs.length > 0) &&
+        b.txs.length <= rules.batch && natural(b.timestamp_ms) &&
+        (mode !== "payment" || record.timestamp_ms === b.timestamp_ms));
+    if (full) check(Array.isArray(proposal.observations));
+    if (rotations !== undefined) check(expected.seat == null && record.proof.handoff === undefined);
+    replayRotations(rotations, profile, committee, domain, b);
+    const plan = seatPolicy(record.proof.handoff, expected.seat, height, domain, members, committee, feed);
+    let tx, ops, change;
+    if (shielded) {
+        check(!plan && fields(proposal, "block,observations,shielded"));
+        ops = shieldedOps50(proposal.shielded, format, rules);
+    } else if (registration) {
+        const g = proposal.registration;
+        check(g && fields(g, "campaign,domain,ed,ml,pq,rid,sig") &&
+            g.domain === domain && g.campaign === campaign && (full || g.rid === expected.rid) && !plan);
+        const ed = hex(g.ed, 32);
+        const ml = hex(g.ml, PQ_PK_BYTES);
+        check(committedPaymentRid(ed, ml) === g.rid);
+        dual(registrationMessage(domain, g.rid), ed, ml, hex(g.sig, 64), hex(g.pq, PQ_SIG_BYTES));
+    } else if (empty) {
+        check(fields(proposal, "block,observations") && !plan);
+    } else if (b.txs.some(t => t.payload !== undefined)) {
+        check(full && expected.seat == null);
+        change = rotation(proposal, committee, feed);
+    } else {
+        check(proposal.registration === undefined && proposal.shielded === undefined);
+        checkPaymentBatch(b.txs, domain, height, profile[2].protocol);
+        if (full) {
+            for (const item of b.txs) verifySignedFields(item, item.id, domain, item);
+        } else {
+            const matches = b.txs.filter(t => t.id === txid);
+            check(matches.length === 1);
+            tx = matches[0];
+            verifySignedFields(tx, txid, domain, record);
+        }
+    }
+    const {round, voters} = quorum(record.proof, b, domain, members, committee, feed, plan);
+    const result = {verified:true, height, round, block:b.block_hash, voters};
+    if (full) {
+        const kind = registration ? "registration" : shielded ? "shielded" : empty ? "empty" :
+            change ? "rotation" : "payment";
+        const current = bytesToHex(hash(encode(members)));
+        if (expected.floor?.height === height - 1 && expected.floor.nextCommittee !== undefined)
+            check(expected.floor.nextCommittee === current);
+        if (change) members[change.seat].ml = [...change.next];
+        return {...result, kind, committee, nextCommittee:change ? bytesToHex(hash(encode(members))) : current};
+    }
+    if (registration) return {...result, rid:expected.rid, micro};
+    if (shielded) return {...result, format, shielded:Object.freeze(ops)};
+    return {...result, txid, from:tx.from, to:tx.to, amount:tx.amount, nonce:tx.nonce};
+}
+
+// Internal to blockOrigin. Check the entire populated or empty round once
+// and use this same pre-round committee for the proposer signature.
+export function verifyRoundCertificate(record, expected) {
+    return verify(record, expected, "round");
 }
 
 export function verifyFinality(record, expected) {
@@ -238,14 +362,14 @@ export function checkLedgerReceipt(record, txid, height) {
 }
 
 export function verifyRegistration33(record, expected) {
-    try { return verify(record, expected, true); }
+    try { return verify(record, expected, "registration"); }
     catch { return { verified: false }; }
 }
 
 export function checkRegistrationReceipt(record, height) {
     try {
         check(import.meta.env?.VITE_LOGOS_TESTNET21 === "1");
-        const rid = wire(record.proof.value, 512 * 1024).registration.rid;
+        const rid = wire(record.proof.value, MAX_ROUND_BYTES).registration.rid;
         return verifyRegistration33(record, { rid, height, domain: import.meta.env.VITE_BOUND_PAYMENT_DOMAIN,
             chain: import.meta.env.VITE_BOUND_PAYMENT_CHAIN_ID });
     } catch { return { verified: false }; }
@@ -253,6 +377,6 @@ export function checkRegistrationReceipt(record, height) {
 
 /** LRB50 candidate: quorum certificate of a shielded round (public operation fields only). */
 export function verifyShielded50(record, expected) {
-    try { return verify(record, { ...expected, txid: undefined }, "shielded50"); }
+    try { return verify(record, expected, "shielded"); }
     catch { return { verified: false }; }
 }

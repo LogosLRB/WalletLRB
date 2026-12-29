@@ -9,7 +9,7 @@ import * as sig from "../src/crypto/ml_dsa.js";
 import { isCommittedPaymentRid } from "../src/tx.js";
 import {
     keys50, dispose50, parseAddress50, seal50, open50, scan50, call50, prepareShield50, prepareTransfer50,
-    prepareUnshield50, prepareMerge50, selectNotes50, randomDigest50, FEE50, PREFIX50,
+    prepareUnshield50, prepareMerge50, selectNotes50, randomDigest50, assertPlan50, FEE50, PREFIX50,
 } from "../src/shielded50.js";
 
 const domain = "ab".repeat(32);
@@ -44,6 +44,58 @@ describe("shielded50", () => {
     let alice, bob;
     beforeAll(async () => { alice = await keys50(root("alice"), domain); bob = await keys50(root("bob"), domain); });
 
+    // Keep spending keys and rho identical across domains (shielded/tests/network_nf.rs).
+    // A prover verifying its own proofs would miss a stale WASM spent-index rule.
+    const limb = i => (i.toString(16).padStart(2, "0") + "000000").repeat(8);
+    const spends = [3, 7].map(i => ({ sk: limb(i), value: 0, rho: limb(i + 1), rcm: limb(i + 2) }));
+    const vectors = [
+        ["D", "3f89ce7aa5bc51913a2bf2b5437f2af0694bab4ca6fba9fb52dd90827fe56ad6",
+            "2ae26134dced14310ce0772b4c31873c5c12bd5869826a579029e95851179c76",
+            "d4dcdd0b3b7b94236e0f5765884aba7a56f8316da350a24b93d6206d5749da5e"],
+        ["A", bytesToHex(new TextEncoder().encode("LOGOS/LRB51/lab-genesis-00000001")),
+            "f993cc6ad1dcb9084d37c33641108b3f8fa0ad3651d71a1d3fc69c4672b7b63b",
+            "5e3474651a87415c1ea6615883718b754c720c227c3c900d267b396af40d8802"],
+        ["B", "93".repeat(32),
+            "c98552256d046a0446564f153463307baab9c40dd3557f6cf0a59a13e050703a",
+            "a92e7c631828ca04fb46226a2281ae1f98f87442b5c30b0b07e6fa6d6e6a2928"],
+        ["DCM", "1b".repeat(32),
+            "d2aa662fe0f68d151a8269790f9d442e7a48ca63b86a9b64dabc0055cf5f806b",
+            "5d9e181446f32e344550ba73385c75298123c419442f766202eb3d38e6316f02"],
+    ];
+    it.each(vectors)("matches native nullifiers on %s and recovers both outputs", async (_, network, first, second) => {
+        const { sk, apk } = await call50(1, { seed: limb(91) });
+        const outs = [1_000_000 - FEE50, 0].map(value => ({ apk, value, rcm: limb(1) }));
+        const plan = await call50(3, { network, spends, outs });
+        expect(plan.nf).toEqual([first, second]);
+        const next = [], recovered = [];
+        for (const [j, { value, rcm }] of outs.entries()) {
+            const note = await call50(2, { network, sk, value, rcm, nf: plan.nf, j, cm: plan.cm[j] });
+            expect(note).toMatchObject({ ok: true, rho: plan.rho[j] });
+            next.push({ sk, value, rcm, index: j, rho: note.rho });
+            recovered.push(note.nf);
+        }
+        expect((await call50(3, { network, spends: next, outs })).nf).toEqual(recovered);
+    });
+
+    it("requires a 32-byte network for planning and recovery", async () => {
+        const outs = [1, 0].map(value => ({ apk: alice.apk, value, rcm: limb(1) }));
+        const { cm, nf } = await call50(3, { network: domain, spends, outs });
+        for (const network of [undefined, null, "00".repeat(31), "zz".repeat(32)]) {
+            await expect(call50(3, { network, spends, outs })).rejects.toThrow();
+            await expect(call50(2, { network, sk: alice.sk, value: 1, rcm: limb(1), nf, j: 0, cm: cm[0] })).rejects.toThrow();
+        }
+    });
+
+    it("rejects mismatches in either position of the assembled nullifiers or commitments", () => {
+        const plan = { nf: [limb(1), limb(2)], cm: [limb(3), limb(4)] };
+        expect(() => assertPlan50(plan, structuredClone(plan))).not.toThrow();
+        for (const field of ["nf", "cm"]) {
+            for (const pair of [[limb(5), plan[field][1]], [plan[field][0], limb(5)], [...plan[field]].reverse(), []]) {
+                expect(() => assertPlan50(plan, { ...plan, [field]: pair })).toThrow(/планом/);
+            }
+        }
+    });
+
     it("derives deterministic keys and a checked address", async () => {
         const again = await keys50(root("alice"), domain);
         expect(again.address).toBe(alice.address);
@@ -60,14 +112,13 @@ describe("shielded50", () => {
         const restored = await keys50(root("alice"), domain);
         const other = await keys50(root("alice"), "cd".repeat(32));
         try {
-            // Fixed parents and output index make rho identical. Only the recipient
-            // key changes across networks. Check valid commitments on both sides.
+            // Hold the parent nullifiers and output index fixed to isolate note recovery.
             const zero = "00".repeat(32), one = "01" + "00".repeat(31);
             const spends = [zero, one].map(rho => ({ sk: alice.sk, value: 0, rho, rcm: zero }));
-            const inspect = async k => {
+            const inspect = async (k, network = k.domain) => {
                 const outs = [1234, 0].map(value => ({ apk: k.apk, value, rcm: one }));
-                const { cm, nf } = await call50(3, { spends, outs });
-                const n = await call50(2, { sk: k.sk, value: 1234, rcm: one, nf, j: 0, cm: cm[0] });
+                const { cm, nf } = await call50(3, { network: domain, spends, outs });
+                const n = await call50(2, { network, sk: k.sk, value: 1234, rcm: one, nf, j: 0, cm: cm[0] });
                 expect(n.ok).toBe(true);
                 return { cm: cm[0], rho: n.rho, nf: n.nf };
             };
@@ -77,15 +128,15 @@ describe("shielded50", () => {
             expect(separate.rho).toBe(original.rho);
             expect(separate.nf).not.toBe(original.nf);
             expect(separate.cm).not.toBe(original.cm);
+            expect((await inspect(alice, other.domain)).nf).not.toBe(original.nf);
         } finally {
             dispose50(restored);
             dispose50(other);
         }
     });
 
-    it("carries the same fresh network through proof, scan, spent selection and restart", async () => {
-        const networks = ["1", "2"].map(n => bytesToHex(new TextEncoder().encode("LOGOS/LRB51/lab-genesis-0000000" + n)));
-        const net = networks[0], p = pool(net);
+    it.each(vectors)("carries network %s through proof, scan, spent selection and restart", async (_, net) => {
+        const p = pool(net);
         const a = await keys50(root("owner"), net), b = await keys50(root("second"), net);
         let restored;
         try {
@@ -94,7 +145,7 @@ describe("shielded50", () => {
             const view = await scan50(p.chain, a), owned = view.notes.find(n => n.value > 0);
             const pay = await prepareTransfer50(a, view, view.notes, b.address, 612_347, "private memo");
             expect(pay.op.nf).toContain(owned.nf);
-            expect((await call50(7, {network: networks[1], op:pay.op})).ok).toBe(false);
+            expect((await call50(7, { network: domain, op: pay.op })).ok).toBe(false);
             await p.apply(pay.op);
             dispose50(a);
             restored = await keys50(root("owner"), net);

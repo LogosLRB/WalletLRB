@@ -8,6 +8,7 @@ import { signMailboxAction } from "./auth.js";
 //
 // The default client challenge is 20 bits.
 
+import { WIRE_TARGET_BYTES } from "./sealed.js";
 import { padJson } from "./padding.js";
 import { solvePow, POW_DEFAULT_BITS, randomSequence } from "./pow.js";
 export { solvePow } from "./pow.js";
@@ -88,10 +89,8 @@ function fromB64(s) {
 
 // ─── API calls ───────────────────────────────────────────────────────
 
-// CRIT-METADATA FIX: pad EVERY request body to FIXED_REQUEST_BYTES so a
-// TLS-terminator (CF / FR-proxy / MITM) cannot tell `/drop_frame` from
-// `/v2/poll` from `/v2/ack` from `/identity/lookup` by request size alone.
-// Server ignores unknown `_p` field (pydantic Extra=ignore default).
+// padJson pads requests that fit its budget. Larger requests pass through.
+// The relay still sees the route and timing. This creates no continuous cover.
 async function postJson(path, body, endpoint = getEndpoint()) {
     const r = await fetch(endpoint + path, {
         method: "POST",
@@ -139,27 +138,48 @@ export async function dropFrame(recipientRid, payloadBytes, opts = {}) {
     return await postJson("/drop_frame", body);
 }
 
+const natural = value => Number.isSafeInteger(value) && value >= 0;
+const bounded = value => typeof value === "string" && value.length > 0 && value.length <= 512;
+function referenceKey(frame) {
+    if (!(natural(frame?.id) || bounded(frame?.id)) || !natural(frame.epoch) || !bounded(frame.token))
+        throw Error("Invalid mailbox reference");
+    return JSON.stringify([frame.id, frame.epoch]);
+}
+
 /**
  * Poll mailbox for incoming frames.
  *
  * @param {object} secrets — unlocked hybrid mailbox identity
  * @returns {Array<{id, payload, token, epoch, cover}>}
  */
-export async function pollBatch(secrets, endpoint = getEndpoint()) {
+export async function pollBatch(secrets, endpoint = getEndpoint(), current = () => true) {
     const r = await postJson("/v2/poll", signMailboxAction(secrets,"poll",endpoint), endpoint);
+    if (!Array.isArray(r?.frames) || r.frames.length > (r.slots === "fixed4-v1" ? 4 : 32))
+        throw Error("Invalid mailbox batch");
     // One authenticated, non-destructive response on a successful empty
     // fixed-slot poll. No timer, no fake message, no empty ACK, no retry loop.
-    if (r.slots === "fixed4-v1" && Array.isArray(r.frames) && r.frames.length === 0) {
+    if (current() && r.slots === "fixed4-v1" && r.frames.length === 0) {
         const idle = await postJson("/v2/pad", signMailboxAction(secrets,"pad",endpoint), endpoint);
         if (idle?.ok !== true || idle?.acknowledged !== 0) throw Error("Mailbox idle receipt refused");
     }
-    const frames = (r.frames ?? []).map((f) => ({
-        id: f.id,
-        epoch: f.epoch,
-        cover: !!f.cover,
-        token: f.token,
-        payload: f.cover ? null : fromB64(f.payload),
-    }));
+    // A reference must identify exactly one delivery within this poll.
+    // Redelivery across polls may rotate tokens. The encrypted inbox dedupes
+    // on payload so distinct references for the same ciphertext still get ACKs.
+    const seen = new Map(), frames = [];
+    for (const f of r.frames) {
+        if (f?.cover === true) continue;
+        const key = referenceKey(f);
+        if ((f.cover !== undefined && f.cover !== false) || typeof f.payload !== "string" ||
+            !f.payload.length || f.payload.length > 4 * Math.ceil(WIRE_TARGET_BYTES / 3))
+            throw Error("Invalid mailbox frame");
+        const old = seen.get(key);
+        if (old) {
+            if (old.token !== f.token || old.payload !== f.payload) throw Error("Conflicting mailbox reference");
+            continue;
+        }
+        seen.set(key, f);
+        frames.push({id:f.id, epoch:f.epoch, cover:false, token:f.token, payload:fromB64(f.payload)});
+    }
     return frames;
 }
 
@@ -170,8 +190,12 @@ export async function pollBatch(secrets, endpoint = getEndpoint()) {
  * @param {Array<{id, epoch, token}>} acks
  */
 export async function ackFrames(secrets, acks, endpoint = getEndpoint()) {
+    if (!Array.isArray(acks) || !acks.length || acks.length > 32 ||
+        new Set(acks.map(referenceKey)).size !== acks.length) throw Error("Invalid mailbox ACK");
     const refs = acks.map(a => [a.id,a.epoch,a.token]);
-    return postJson("/v2/ack", signMailboxAction(secrets,"ack",endpoint,refs),endpoint);
+    const receipt = await postJson("/v2/ack", signMailboxAction(secrets,"ack",endpoint,refs),endpoint);
+    if (receipt?.ok !== true || receipt.acknowledged !== refs.length) throw Error("Unconfirmed mailbox ACK");
+    return receipt;
 }
 
 /** Sanity check — pings the server. */

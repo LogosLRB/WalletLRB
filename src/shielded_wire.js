@@ -1,6 +1,7 @@
 // Outbound data boundary, not a second proof verifier. Mirrors wire::Op.
 // A local receipt, sender metadata, cleartext memo or keys must never be
 // forwarded as part of a pool operation, even if the node would reject it.
+import { V1, V2, formatFee } from "./shielded_format.js";
 import { isCommittedPaymentRid } from "./tx.js";
 
 const fields = new Set(["anchor", "nf", "cm", "pub_in", "pub_out", "fee", "enc", "proof", "recipient", "format"]);
@@ -30,8 +31,8 @@ export function shieldedWire(op) {
     }
     const { anchor, nf, cm, pub_in, pub_out, fee, recipient, enc, proof, format } = op;
     const tagged = Object.hasOwn(op, "format");
-    check(!tagged || format === "shielded51-v2");
-    check(fee === (tagged ? 7830 : 783));
+    check(!tagged || format === V2);
+    check(fee === formatFee(tagged ? V2 : V1));
     for (const amount of [pub_in, pub_out]) check(Number.isSafeInteger(amount) && amount >= 0 && amount < 2 ** 48);
     check(pub_out ? pub_in === 0 && isCommittedPaymentRid(recipient) : !Object.hasOwn(op, "recipient"));
     const out = {

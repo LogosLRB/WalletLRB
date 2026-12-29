@@ -1,6 +1,9 @@
+import { stateFormat } from "./shielded_format.js";
+import { checkReleaseReceipt } from "./round_finality.js";
+import { oncePrefix } from "./address51.js";
 import { activeRegistration } from "./registration33.js";
 import { PQ_PK_BYTES, PQ_SK_BYTES } from "./crypto/constants.js";
-import { committedPaymentRid, isCommittedPaymentRid, signCommittedPayment } from "./tx.js";
+import { committedPaymentRid, isBoundPaymentRid, matchesPaymentSender, signCommittedPayment } from "./tx.js";
 import { hexToBytes } from "@noble/hashes/utils";
 import { canonicalForSigning } from "./canonical.js";
 import { verify as verifyEd } from "./crypto/ed25519.js";
@@ -31,7 +34,9 @@ export function checkSignedPayment(body, fields, pin) {
         body.nonce !== asJsonU64(fields.nonce) || body.amount !== asJsonU64(fields.amount) ||
         body.fee !== asJsonU64(fields.fee ?? 0)) fail();
     const [ed, pq, edSig, pqSig] = [body.ed_pk_hex, body.pq_pk_hex, body.sig_hex, body.pq_sig_hex].map(hexToBytes);
-    if (committedPaymentRid(ed, pq) !== fields.from) fail();
+    const once = body.from.startsWith(oncePrefix) || body.to.startsWith(oncePrefix);
+    if (!matchesPaymentSender(fields.from, ed, pq, pin) ||
+        ((once || import.meta.env?.VITE_LOGOS_TESTNET21 === "1") && !isBoundPaymentRid(fields.to, pin))) fail();
     const message = canonicalForSigning({ ...body, pq_public_key: pq });
     if (!verifyEd(edSig, message, ed) || !verifyPq(pqSig, message, pq)) fail();
 }
@@ -57,8 +62,10 @@ export function signPinnedPayment(head, pin, keys, fields, confirmedDomain) {
     const policy = protectedAccount(head, pin, keys);
     if (policy.error || pin !== confirmedDomain || fields.from !== policy.address)
         throw new Error(policy.error ?? "Счёт или сеть изменились. Подтвердите перевод заново.");
-    if (import.meta.env?.VITE_LOGOS_TESTNET21 === "1" && !isCommittedPaymentRid(fields.to))
+    if (import.meta.env?.VITE_LOGOS_TESTNET21 === "1" && !isBoundPaymentRid(fields.to, pin))
         throw new Error("В этой сети получателю нужен адрес lrbpq2.");
+    if (head.one_use_payment_addresses === false && fields.to.startsWith(oncePrefix))
+        throw new Error("Разовые адреса ещё не активированы в этой сети.");
     if (import.meta.env?.VITE_LOGOS_TESTNET21 === "1" &&
         ![0n, 783n].includes(asU64(fields.fee ?? 0)))
         throw new Error("Для этой тестовой сети доступна только стандартная комиссия.");
@@ -91,6 +98,31 @@ export function paymentReceipt(txid, domain, receipt, head) {
     return unknown;
 }
 
+// Only the locally computed TXID may select a receipt. A node status can
+// locate the certificate, but cannot supply the release pin or prove finality.
+export async function readPaymentStatus(chain, ticket, current) {
+    const { id, domain } = ticket;
+    const valid = () => current() && chain.paymentNetworkDomain === domain;
+    const unknown = { state: "unknown", terminal: false };
+    try {
+        if (!valid()) return unknown;
+        const receipt = await chain.txStatus(id);
+        if (!valid()) return unknown;
+        const head = await chain.head();
+        if (!valid()) return unknown;
+        const status = paymentReceipt(id, domain, receipt, head);
+        if (import.meta.env?.VITE_LOGOS_TESTNET21 !== "1" || status.state !== "finalized") return status;
+        const record = await chain.finality(id).catch(() => null);
+        if (!valid()) return unknown;
+        if (!record) return { ...status, state: "unchecked", terminal: false };
+        const checked = checkReleaseReceipt(record, id, status.height, domain);
+        return checked.verified && checked.from === ticket.from && checked.to === ticket.to &&
+            checked.amount === ticket.amount && (ticket.nonce === undefined || checked.nonce === ticket.nonce)
+            ? { ...status, state: "verified", count: checked.voters.length }
+            : { ...status, state: "mismatch" };
+    } catch { return unknown; }
+}
+
 // Used only after a signed payment was handed to the transport. This is
 // permission to read the status of our ID, never permission to send again.
 export function paymentOutcomeUnknown(error) {
@@ -108,10 +140,17 @@ const issueHints = {
     same_address: "Адреса отправителя и получателя должны различаться.",
     amount: "Укажите положительную сумму в LGN с точностью до 6 знаков после запятой. В запросе сумма передаётся целым числом микроединиц.",
     nonce: "Проверьте историю и обновите счёт. Кошелёк определяет номер перевода (nonce) по данным счёта.",
-    fee: "Проверьте стандартную комиссию сети. В запросе комиссия передаётся целым числом микроединиц.",
+    fee: "Укажите комиссию (fee) 0 или 783. В обоих случаях спишется 783 микро-LGN сверх суммы.",
+    memo: "В открытом переводе поле memo должно быть null.",
+    fields: "Уберите лишние поля из запроса.",
+    json: "Нужен один полный объект JSON в кодировке UTF-8.",
+    ed_pk_hex: "Проверьте ed_pk_hex (64 шестнадцатеричных знака).",
+    sig_hex: "Проверьте sig_hex (128 шестнадцатеричных знаков).",
+    pq_pk_hex: "Проверьте pq_pk_hex (3904 шестнадцатеричных знака).",
+    pq_sig_hex: "Проверьте pq_sig_hex (6618 шестнадцатеричных знаков).",
     payload: "Проверьте дополнительные данные перевода (payload).",
     stealth_meta: "Проверьте формат дополнительных данных stealth_meta.",
-    format: "Проверьте формат запроса и версию кошелька.",
+    format: "Проверьте формат запроса, соответствие ключей отправителю и обе подписи.",
 };
 
 // Testnet D only, after dispatch. A refusal never supplies a replacement
@@ -123,11 +162,11 @@ export function paymentFailure(error, once) {
             ? "Перевод отклонён (409). Идентификатор сети не совпадает. Проверьте, что кошелёк подключён к нужной тестовой сети."
             : "Перевод отклонён из-за конфликта (409). Проверьте историю переводов и обновите счёт." };
     }
-    if (error?.status === 422) {
+    if (error?.status === 422 || (error?.status === 400 && body?.error === "invalid_payment")) {
         const issues = body?.error === "invalid_payment" && body.ok === false &&
             body.txid === null && Array.isArray(body.issues) ? body.issues : [];
         const hints = Object.entries(issueHints).filter(([code]) => issues.includes(code)).map(([, text]) => text);
-        return { check: null, message: "Перевод отклонён (422). " +
+        return { check: null, message: `Перевод отклонён (${error.status}). ` +
             (hints.join(" ") || "Точная причина неизвестна. Сверьте данные перевода и версию кошелька.") };
     }
     if (once) {
@@ -152,10 +191,15 @@ export function poolProfileMatches(chain, head, domain) {
         head.committed_payment_addresses === true && matchesRelease(head, domain);
 }
 
-export async function confirmPoolRoute(chain, domain) {
+// New proofs must still match the advertised format after proving. A retry
+// sends its saved bytes unchanged so the node can apply the v1 shield grace.
+export async function confirmPoolRoute(chain, domain, format) {
     if (import.meta.env?.VITE_LOGOS_TESTNET21 !== "1") return;
     if (domain !== import.meta.env.VITE_BOUND_PAYMENT_DOMAIN ||
         chain?.baseUrl !== import.meta.env.VITE_BOUND_PAYMENT_RPC_URL ||
-        chain?.paymentNetworkDomain !== domain || !poolProfileMatches(chain, await chain.head(), domain))
+        chain?.paymentNetworkDomain !== domain)
+        throw new Error("Сеть операции не подтверждена. Обновите данные Testnet.");
+    const head = await chain.head();
+    if (!poolProfileMatches(chain, head, domain) || (format !== undefined && stateFormat(head.shielded) !== format))
         throw new Error("Сеть операции не подтверждена. Обновите данные Testnet.");
 }

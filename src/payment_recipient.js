@@ -2,16 +2,16 @@ import bs58 from "bs58";
 import { ed25519 } from "@noble/curves/ed25519";
 import { blake3 } from "@noble/hashes/blake3";
 
-import { committedAddressPrefix, isCommittedPaymentRid } from "./tx.js";
+import { committedAddressPrefix, isBoundPaymentRid } from "./tx.js";
 
 const prefix = "lrbpq1_";
 const base58 = /^[1-9A-HJ-NP-Za-km-z]+$/;
 
-export function paymentAddress(input, { allowHybrid = true, allowCommitted = true } = {}) {
+export function paymentAddress(input, { allowHybrid = true, allowCommitted = true, networkDomain } = {}) {
     if (typeof input !== "string") return null;
     const address = input.replace(/^[ \t\r\n]+|[ \t\r\n]+$/g, "");
     if (address.startsWith(committedAddressPrefix)) {
-        return allowCommitted && isCommittedPaymentRid(address) ? { address, hybrid: true } : null;
+        return allowCommitted && isBoundPaymentRid(address, networkDomain) ? { address, hybrid: true } : null;
     }
     const hybrid = address.startsWith(prefix);
     if (hybrid && !allowHybrid) return null;
@@ -29,7 +29,7 @@ export function paymentAddress(input, { allowHybrid = true, allowCommitted = tru
     return { address, hybrid };
 }
 
-/** A display-only check code. Current wire addresses have no embedded checksum. */
+/** A display-only check code. Independent of any embedded checksum. */
 export function paymentAddressCode(address) {
     const data = new TextEncoder().encode("LOGOS:payment-address-check:v1\0" + address);
     const digest = blake3(data);

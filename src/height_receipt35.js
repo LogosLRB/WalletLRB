@@ -1,6 +1,6 @@
 // Testnet D. Locate a submitted transfer using only public heights. The
 // admission response and the public index are not finality certificates.
-import { recordFromHeight } from "./stealth27.js";
+import { recordFromHeight, isCertifiedRotation } from "./stealth27.js";
 import { checkReleaseReceipt } from "./round_finality.js";
 
 const requireView = value => { if (!value) throw new Error("Unconfirmed public block"); };
@@ -35,6 +35,15 @@ export async function confirmedByHeight35(chain, ticket, current, wait = pace) {
             requireView(current());
             const envelope = await chain.blockProof(block.height);
             requireView(current() && envelope?.height === block.height);
+            if (block.txs.some(t => t.payload !== undefined)) {
+                requireView(import.meta.env?.VITE_LOGOS_TESTNET21 === "1" &&
+                    domain === import.meta.env.VITE_BOUND_PAYMENT_DOMAIN &&
+                    chainId === import.meta.env.VITE_BOUND_PAYMENT_CHAIN_ID &&
+                    import.meta.env.VITE_LOGOS_SEAT25_PIN === undefined &&
+                    import.meta.env.VITE_LOGOS_SEAT25_ACTIVATION === undefined &&
+                    isCertifiedRotation(envelope, block, {chain:chainId,domain}));
+                continue;
+            }
             for (const tx of block.txs) {
                 requireView(current());
                 const record = recordFromHeight(envelope, block, tx);

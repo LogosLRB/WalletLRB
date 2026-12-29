@@ -12,8 +12,8 @@ export const DISCLOSURE50 = Object.freeze({
     shield: "Пополнение видно всем. По адресу депозита можно напрямую связать его с вашим открытым адресом и суммой пополнения.",
     transfer: "Внутри пула сумма и адреса сторон скрыты. Время и комиссия видны. Полная анонимность не гарантируется.",
     unshield: "При выводе сумма и адрес получателя видны всем. Вход и выход можно сопоставить по сумме и времени.",
-    ordinary: "Обычный перевод. Сумма, оба адреса и время видны в блоке.",
-    stealth: "Публичный перевод по стелс-RID. Сумма, оба адреса и время видны в блоке. Один RID всегда ведёт на один адрес.",
+    ordinary: "Обычный перевод на многоразовый адрес lrbpq2_. Сумма, оба адреса и время видны в блоке.",
+    stealth: "Публичный перевод по стелс-RID. Сумма, оба адреса и время видны в блоке. Один RID всегда ведёт на один адрес. Код lrbs1_ многоразовый. Повторные поступления можно связать.",
 });
 
 export function poolDisclosure50(kind) {
@@ -87,7 +87,7 @@ export function shieldWarnings50({ state, amount }) {
 export function exitWarnings50({ state, height, spends, amount, recipient, mainAddress, fresh, fee = state?.fee ?? FEE50 }) {
     const w = poolWarnings(state);
     if (recipient && mainAddress && recipient === mainAddress)
-        w.push("Это ваш основной адрес. Если с него же вы пополняли пул, вход и выход связаны напрямую. Лучше вывести на новый одноразовый адрес.");
+        w.push("Это ваш основной адрес. Если с него же вы пополняли пул, вход и выход связаны напрямую. Лучше вывести на новый отдельный адрес.");
     else if (!fresh)
         w.push("Адрес получателя виден всем. Если он уже связан с вами, вывод связывается с вами.");
     if (!isRound50(amount)) {
@@ -154,12 +154,12 @@ export async function freshExit50({ reserve, address, lookup, limit = 64 }) {
     let after = 0;
     for (let k = 0; k < limit; k++) {
         const n = await reserve(after);
-        if (!Number.isSafeInteger(n) || n < 1 || n > EXIT_MAX50 || n <= after) throw new Error("Номер одноразового счёта вне диапазона.");
+        if (!Number.isSafeInteger(n) || n < 1 || n > EXIT_MAX50 || n <= after) throw new Error("Номер отдельного счёта вне диапазона.");
         const index = EXIT_BASE50 + n, a = address(index);
         if (!used50(await lookup(a))) return { n, index, address: a, skipped: k };
         after = n;
     }
-    throw new Error(`Подряд ${limit} одноразовых счетов уже использованы. Вывод не отправлен.`);
+    throw new Error(`Подряд ${limit} отдельных счетов уже использованы. Вывод не отправлен.`);
 }
 
 /**
@@ -225,7 +225,7 @@ export async function connection50(signal) {
 /** True when this browser can build proofs (Tor Browser "Safer"/"Safest" disables WebAssembly). */
 export const wasmAvailable50 = () => typeof WebAssembly === "object" && typeof WebAssembly.instantiate === "function";
 
-// Exits to the wallet's own single-use accounts (public data and a local index only).
+// Exits to the wallet's own separate public accounts (public data and a local index only).
 // v50.4: moved here from the Shielded screen, so that an exit is recorded whenever its withdrawal is found included.
 const EXITS = "logos-shielded50-exits";
 export function exits50(domain) {

@@ -96,6 +96,9 @@ describe("send504 recipient detection", () => {
         expect(visibility504("ordinary", false)).toMatch(/Сумма, оба адреса и время видны в блоке/);
         expect(visibility504("ordinary", true)).toMatch(/При выводе сумма и адрес получателя видны всем.*сопоставить/);
         expect(visibility504("stealth", false)).toMatch(/Публичный перевод.*оба адреса и время видны в блоке.*Один RID всегда ведёт на один адрес/);
+        expect(visibility504("stealth", false)).toMatch(/lrbs1_ многоразовый.*браузер/);
+        expect(visibility504("khe", false)).toMatch(/lrbpq2_once_.*одно зачисление/);
+        expect(visibility504("ordinary", false)).toMatch(/многоразовый адрес lrbpq2_/);
         expect(visibility504("empty", false)).toMatch(/lrbpq2_.*lrbz50.*lrbs1_/);
     });
 });

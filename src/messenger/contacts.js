@@ -24,6 +24,21 @@ import { padJson } from "./padding.js";
 let storageOwner = null;
 let storageGeneration = 0;
 let _storageKey = null;   // CryptoKey | null
+let readerSession = null;
+
+// Reopening the same account must retire even a reader between ticks.
+export function inboxSignal(owner) {
+    if (!_storageKey || !_cacheLoaded || storageOwner !== owner)
+        throw new Error("Recipient storage is unavailable");
+    readerSession ??= new AbortController();
+    return readerSession.signal;
+}
+
+function nextStorageGeneration() {
+    readerSession?.abort();
+    readerSession = null;
+    return ++storageGeneration;
+}
 
 /** Called from session unlock — derives AES key from ed25519Seed. */
 export async function setStorageKey(ed25519Seed) {
@@ -35,7 +50,7 @@ export async function setStorageKey(ed25519Seed) {
     concatBytes.set(domain, 0);
     concatBytes.set(ed25519Seed, domain.length);
     const rawKey = _blake3(concatBytes, { dkLen: 32 });
-    const generation = ++storageGeneration;
+    const generation = nextStorageGeneration();
     _storageKey = null;
     storageOwner = null;
     _cache.clear();
@@ -51,7 +66,7 @@ export async function setStorageKey(ed25519Seed) {
 }
 
 export function clearStorageKey() {
-    storageGeneration++;
+    nextStorageGeneration();
     storageOwner = null;
     _storageKey = null;
     _cache.clear();
@@ -666,6 +681,21 @@ export function withInbox(owner, task) {
             return value;
         };
         return task({
+            // A follower needs the winner's durable history and outbox on
+            // handoff. Preserve edits made locally while decrypting.
+            async refreshConversations() {
+                async function refresh(name) {
+                    const seq = _writeSeq.get(name);
+                    const value = await read(name);
+                    check();
+                    if (seq === _writeSeq.get(name)) _cache.set(name,value);
+                }
+                await refresh(STORAGE_KEY);
+                for (const {rid} of listContacts()) {
+                    await refresh(convKey(rid));
+                    await refresh(unreadKey(rid));
+                }
+            },
             async seen(digest) {
                 return (await read(prefix + digest)) === digest;
             },

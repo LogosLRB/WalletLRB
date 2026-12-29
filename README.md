@@ -1,18 +1,22 @@
 # LOGOS Wallet + Messenger
 
-## Testnet D payments
+## F4 public payments
 
 [Open the current test wallet](https://lrb.agialgebra.com/wallet/). Use the same browser profile to keep local data. Paste the recipient-issued `lrbs1_` code in the regular Send field, enter the amount and review once. Never send to a legacy address as an intermediate step.
 
-On Testnet D, both kinds of payment spend the funded `lrbpq2_` account and submit to `/submit_tx_full`. The client checks the pinned network, computes the next nonce and verifies Ed25519 and ML-DSA-65 locally. A one-time code identifies a separate committed destination. Amounts, sender and one-time destination remain public. A code is not proof of the recipient’s identity.
+On F4, use `POST /api/submit_tx_full`. The client checks the pinned network, computes the next nonce and verifies Ed25519 and ML-DSA-65 locally. Ordinary `lrbpq2_` addresses accept repeated credits. A reusable `lrbs1_` code resolves to the same ordinary address each time. This browser reserves one attempt per destination and network. Other devices can pay it again. Choose KHE-only for a single credit enforced by the ledger (`lrbpq2_once_`). All three expose sender, destination and amount. Verify identity separately.
 
-Developers should use `src/stealth_send.js` with a pinned client and the recipient-issued code. The older registry sender and its smoke scripts are for legacy environments only. Never paste secrets into a command, website or issue report. Testnet D release builds must set the network, endpoint and domain pins and the two Testnet feature flags. The default development build does not provide production pins.
+Set `fee` to 0 or 783 micro-LGN. Both debit `amount + 783`. See the [F4 payment, history and reset guide](../gateway/source/www/testnet-gateway/public/TESTNET_ACCESS.md).
+
+Developers should use `src/stealth_send.js` with a pinned client and the recipient-issued code. The older registry sender and its smoke scripts are for legacy environments only. Never paste secrets into a command, website or issue report. Testnet release builds must set the network, endpoint and domain pins and the two Testnet feature flags. The default development build does not provide production pins.
 
 
-Post-quantum wallet for the LOGOS LRB blockchain, with an **integrated end-to-end encrypted messenger**.
+## Messenger availability
+
+The F4 site disables messaging. The following capabilities belong to other profiles. The HTTP v2 candidate signs poll, ACK and idle receipts with Ed25519 and ML-DSA-65. The relay checks registered keys, audience, freshness, nonce and delivery references. A fixed-slot empty poll can trigger one signed pad. There is no continuous cover traffic. The relay sees request types, identity and timing.
 
 - 🔐 **Hybrid PQ crypto** — Ed25519 + ML-DSA-65 signatures, X25519 + ML-KEM-768 KEM, AES-256-GCM
-- 🛡 **Wire protocol v3** — constant-size frames (8192 bytes), byte-indistinguishable from cover traffic
+- 🛡 **Wire protocol v3** — constant-size encrypted frames (8192 bytes)
 - 🔁 **Double Ratchet (wire v4, opt-in)** — Signal-style PFS + PCS per contact
 - ⚡ **WebSocket push delivery** — sub-second message latency at scale
 - 🧅 **Tor onion endpoint** — direct .onion access via Tor Browser
@@ -92,7 +96,7 @@ AEAD plaintext = [sender_rid (32B) | sig_ed (64B) | sig_mldsa (3309B)
 AEAD key       = blake3("LOGOS:MSG:AEAD:v2" ‖ eph_x_ss ‖ kem_ss ‖ pair_ss)
 AAD            = ver ‖ eph_x_pub ‖ kem_ct
 ```
-Every wire frame is exactly **8192 bytes**. Cover frames produced by the server are byte-indistinguishable.
+Encrypted v3 and v4 message frames are **8192 bytes**. This does not imply a cover schedule or constant HTTP sizes.
 
 ### Wire v4 (Double Ratchet, opt-in)
 ```
@@ -107,7 +111,7 @@ Per-contact ratchet state persisted (encrypted) in `localStorage`. Provides Perf
 - **Anti-replay** — `UNIQUE(rid, seq)` server-side; HMAC-SHA512 ack tokens
 - **Rate limit** — nginx per-IP + in-process per-connection on the messenger server
 
-## WebSocket protocol
+## Legacy WebSocket protocol
 
 ```
 Client                                         Server
@@ -116,7 +120,7 @@ Client                                         Server
   ──── { type:"auth", rid, sig_hex } ──────────►   (verify Ed25519 of sig over DOMAIN || nonce || rid)
   ◄──── { type:"ready" } ───────────────────────
   ◄──── { type:"frame", id, epoch, token, payload(b64) } …
-  ◄──── { type:"frame", id, epoch, token, payload(b64) }     ← cover every 25s
+  ◄──── { type:"frame", id, epoch, token, payload(b64) }
   ──── { type:"ack", acks:[{id,epoch,token}] } ──►
   ──── { type:"ping" } ────────────────────────►
   ◄──── { type:"pong" } ───────────────────────
@@ -149,7 +153,7 @@ The wallet does **not** defend against:
 - **Compromised endpoint device** (malware, screen recorder, malicious extension)
 - **Loss of BIP-39 seed** (single point of failure — write it down on paper)
 - **Coercion of the user** (rubber-hose, legal compulsion)
-- **Statistical traffic analysis with a state-level adversary across many sessions** (mitigated but not eliminated by constant-size frames + cover traffic)
+- **Statistical traffic analysis with a state-level adversary across many sessions** (frame padding leaves timing visible)
 
 ## Contributing
 

@@ -9,7 +9,7 @@ import { asU64 } from "./uint.js";
 //
 // Numbers are in micro-LGN (1 LGN = 1_000_000 micro-LGN).
 
-/** Base fee — applies when fee=0 is sent (server auto-fills 783). */
+/** Base fee — applies when fee=0 is sent (effective debit includes 783 without changing the signed fee). */
 export const FEE_STANDARD = 783;
 
 /** Fast tier — ~5x base, gets included a slot or two earlier on a busy chain. */

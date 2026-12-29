@@ -173,10 +173,7 @@ export function validateValidatorRid(validator) {
  * Returns whatever the chain endpoint returns (`{ok, ...}`); throws
  * `StakeError` subclasses on validation, sign, or network failure.
  *
- * NOTE on amount semantics: the chain treats `amount` as required-and-
- * positive for `delegate` and ignores it for the other three. We pass
- * `amount` straight through (caller responsibility); the action helpers
- * below codify each variant's amount semantics.
+ * Delegate signs a positive amount. Full exit, claim and harvest sign zero.
  */
 async function submitStakeAction(chain, session, { action, validator, amount }) {
     const wireAmount = asJsonU64(amount ?? 0);
@@ -254,31 +251,21 @@ export async function delegate(chain, session, { validator, amount_micro }) {
     });
 }
 
-/**
- * Start cooldown on the full position at this validator.
- */
-export async function undelegate(chain, session, { validator, amount_micro = 0 }) {
-    if (asU64(amount_micro) !== 0n) {
-        throw new StakeError("undelegate: full position requires amount 0", "bad_amount");
-    }
-    return await submitStakeAction(chain, session, {
-        action: "undelegate",
-        validator,
-        amount: 0n,
-    });
+// Reject either spelling before signing. An accidental partial-exit
+// request must never become authorization to withdraw the entire position.
+export function requireFullPosition({ amount_micro = 0, amount = 0 }) {
+    if (asU64(amount_micro) !== 0n || asU64(amount) !== 0n)
+        throw new StakeError("Для выхода из всей позиции укажите amount 0. Частичный выход недоступен.", "bad_amount");
 }
 
-/**
- * Claim a fully-cooled-down position from `validator`. `amount` is
- * ignored chain-side (always 0 in the canonical), but the canonical
- * still binds it so an attacker cannot pivot to a non-zero variant.
- */
-export async function claim(chain, session, { validator }) {
-    return await submitStakeAction(chain, session, {
-        action: "claim",
-        validator,
-        amount: 0n,
-    });
+export async function undelegate(chain, session, options) {
+    requireFullPosition(options);
+    return submitStakeAction(chain, session, { action: "undelegate", validator: options.validator, amount: 0n });
+}
+
+export async function claim(chain, session, options) {
+    requireFullPosition(options);
+    return submitStakeAction(chain, session, { action: "claim", validator: options.validator, amount: 0n });
 }
 
 /**
@@ -296,7 +283,7 @@ export async function harvest(chain, session, { validator }) {
 
 // ─── helpers ────────────────────────────────────────────────────
 
-function sessionRid(session) {
+export function sessionRid(session) {
     if (!session?.secrets?.ed25519Pub) {
         throw new StakeError("session has no ed25519Pub", "session_missing");
     }

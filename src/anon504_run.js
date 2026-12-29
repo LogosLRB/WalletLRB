@@ -147,7 +147,7 @@ export async function scan504(chain, keys, onProgress, head = null) {
     const h = head ?? await chain.head();
     if (!poolProfileMatches(chain, h, keys?.domain))
         throw notSent("Узел не подтвердил сеть кошелька. Обновите данные.");
-    const view = await scan50(chain, keys, onProgress);
+    const view = await scan50(chain, keys, onProgress, h);
     return Object.assign(view, { headAt, finalized: Number.isSafeInteger(h?.finalized) ? h.finalized : null });
 }
 
@@ -391,13 +391,15 @@ export async function one504({ chain, keys, kind, build, check = null, pay = nul
         const view = spendable504(full, scope);
         const why = buildable50(view);
         if (why) throw notSent(why);
+        if (before?.fee !== undefined && before.fee !== view.fee)
+            throw notSent("Комиссия изменилась. Подтвердите операцию заново.");
         guard(full);
         if (check) check(view);
         live();
         say(WORDS[kind][0]);
         built = await build(view);
         live();
-        await confirmPoolRoute(chain, keys.domain);
+        await confirmPoolRoute(chain, keys.domain, view.format);
         live();
         await remember504(scope, built, extra);
     } catch (e) {
@@ -512,11 +514,12 @@ export async function retry504({ chain, keys, nf, stillCurrent = () => true, set
 export async function legacyShieldMine504(keys, rec) {
     try {
         if (rec?.kind !== "shield" || typeof rec.deposit !== "string") return false;
-        const v = await call50(7, { network: keys.domain, op: rec.op });
+        const network = keys.domain;
+        const v = await call50(7, { network, op: rec.op });
         if (!v?.ok || v.deposit !== rec.deposit) return false;
-        const n = await open50(keys, rec.op.enc[0], rec.op.cm[0], keys.domain);
+        const n = await open50(keys, rec.op.enc[0], rec.op.cm[0], network);
         if (!n) return false;
-        const c = await call50(2, { sk: keys.sk, value: n.value, rcm: n.rcm, nf: rec.op.nf, j: 0, cm: rec.op.cm[0] });
+        const c = await call50(2, { network, sk: keys.sk, value: n.value, rcm: n.rcm, nf: rec.op.nf, j: 0, cm: rec.op.cm[0] });
         return !!c?.ok;
     } catch { return false; }
 }
@@ -582,6 +585,7 @@ export async function run504({ chain, keys, plan, to, memo = "", pay, delay = fa
     const of = plan.steps.length, heights = [], want = JSON.stringify(plan.finalSpends ?? plan.spends ?? []);
     let view = before, out = null;
     const bound = (v, when) => {
+        if (v.fee !== plan.shieldedFee) throw notSent("Комиссия изменилась. Подтвердите перевод заново.");
         if (JSON.stringify(finalSelection504(v, plan.amount, out)) !== want)
             throw notSent(`Анонимный баланс изменился ${when}: перевод потратил бы не те части, что вы подтвердили. ` +
                 "Ничего не отправлено. Подтвердите перевод заново.");

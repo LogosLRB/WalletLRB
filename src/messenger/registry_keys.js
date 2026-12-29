@@ -22,6 +22,9 @@ export function privateRegistryKeys(value) {
 const verified = new WeakMap();
 export async function readPrivateChatKeys(chain, rid) {
     if (!chain) throw new Error("Для проверки ключей чата требуется реестр.");
+    // Signed external directories also use the V2 wire format, but must
+    // revalidate the approved generation and expiry on every lookup.
+    if (chain.requireFreshChatKeys === true) return privateRegistryKeys(await chain.registryGet(rid));
     let cached = verified.get(chain);
     if (!cached) { cached = new Map(); verified.set(chain, cached); }
     if (cached.has(rid)) return cached.get(rid);

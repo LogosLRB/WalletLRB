@@ -1,7 +1,9 @@
-import { confirmPoolRoute } from "./payment_policy.js";
+import { V2, stateFormat, buildable50, fee50, lgn50, checkProverBalance, checkProverFormat } from "./shielded_format.js";
+export { FEE50, FEE51, MAX_FEE50, buildable50, fee50 } from "./shielded_format.js";
+import { confirmPoolRoute, poolProfileMatches } from "./payment_policy.js";
 // LRB50 candidate, Testnet D only, synthetic value. Shielded notes ("скрытые платежи").
-// Proofs: Plonky3 uni-stark with hiding FRI (zero knowledge), Poseidon2/KoalaBear, 128 bits proven
-// soundness; the prover is the node's own statement code compiled to WebAssembly (no imports).
+// Proofs: Plonky3 uni-stark with hiding FRI (zero knowledge), Poseidon2/KoalaBear;
+// the prover is the node's own statement code compiled to WebAssembly (no imports).
 // Note encryption: X25519 + ML-KEM-768 -> HKDF-SHA-512 -> AES-256-GCM, the combiner of stealth27.
 // Spent notes are found from the nullifiers published with every leaf: the wallet never asks the
 // node about one particular note, and downloads every leaf of the pool.
@@ -13,15 +15,11 @@ import * as kem from "./crypto/ml_kem.js";
 import * as aead from "./crypto/aes_gcm.js";
 import { WASM_SHA256 } from "./shielded50_pin.js";
 
-// FEE50 is the fee the bundled prover (shielded50.wasm, pinned) builds into every operation. The network's
-// current fee is the `fee` field of the shielded state (fee50): the wallet shows that one and builds only
-// while both agree (buildable50), so a node release with another fee never receives an operation it refuses.
-export const FEE50 = 783, ENC50 = 1228, PAGE50 = 89, MAX50 = 2 ** 48 - 1;
-/** Upper bound for a fee announced by the network (1 LGN); anything else is not a valid state. */
-export const MAX_FEE50 = 1_000_000;
+export const ENC50 = 1228, PAGE50 = 89, MAX50 = 2 ** 48 - 1;
 export const PREFIX50 = "lrbz50.";
+export const ADDRESS50_BYTES = 32 + 32 + 1184 + 4;
 const P = 0x7f000001;
-const ADDR_LEN = 32 + 32 + 1184 + 4, HEADER = 32 + 1088 + 12, PLAIN = 80, MEMO = 39;
+const HEADER = 32 + 1088 + 12, PLAIN = 80, MEMO = 39;
 const text = s => new TextEncoder().encode(s);
 const label = s => text("LOGOS/TESTNET/D/SHIELDED/50/v1/" + s + "\0");
 const fail = m => { throw new Error(m); };
@@ -30,20 +28,7 @@ const hex32 = s => typeof s === "string" && /^[0-9a-f]{64}$/.test(s);
 export const b64 = b => { let s = ""; for (let i = 0; i < b.length; i += 0x8000) s += String.fromCharCode(...b.subarray(i, i + 0x8000)); return btoa(s); };
 export const unb64 = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
 const amount = v => Number.isSafeInteger(v) && v >= 0 && v <= MAX50;
-const lgn50 = micro => (micro / 1e6).toFixed(6).replace(/0+$/, "").replace(/\.$/, "").replace(".", ",") + " LGN";
-/** The fee per shielded operation announced in the network's shielded state, or null when it is not valid. */
-export function fee50(state) {
-    const f = state?.fee;
-    return Number.isSafeInteger(f) && f > 0 && f <= MAX_FEE50 ? f : null;
-}
-/** null when this wallet can build operations for the view's fee, else the reason in plain words. */
-export function buildable50(view) {
-    const f = fee50(view?.state ?? view);
-    if (f === null) return "Сеть не сообщила комиссию анонимных операций. Обновите страницу и повторите.";
-    return f === FEE50 ? null : `Сеть изменила комиссию анонимной операции на ${lgn50(f)}, а эта версия кошелька ` +
-        `строит операции с комиссией ${lgn50(FEE50)}. Анонимный баланс виден, но отправка недоступна до обновления кошелька.`;
-}
-const fee = view => { const why = buildable50(view); if (why) fail(why); return view.fee ?? fee50(view.state); };
+const fee = view => { const why = buildable50(view); if (why) fail(why); return fee50(view.state ?? view); };
 /** 8 uniformly random canonical KoalaBear limbs, little-endian u32 each. */
 export function randomDigest50() {
     const out = new Uint8Array(32), dv = new DataView(out.buffer);
@@ -59,6 +44,7 @@ function canonical(hexDigest) {
     for (let i = 0; i < 8; i++) if (dv.getUint32(4 * i, true) >= P) return false;
     return true;
 }
+export const isDigest50 = value => hex32(value) && canonical(value);
 
 // ── WebAssembly core (same code as the node's verifier) ──
 const WASM_URL = new URL("./shielded50.wasm", import.meta.url);
@@ -83,7 +69,9 @@ async function core() {
     return inst50;
 }
 export async function call50(f, obj) {
-    const w = await core(), input = text(JSON.stringify(obj));
+    const format = f === 4 ? obj.format : undefined;
+    if (f === 4) checkProverBalance(obj);
+    const input = text(JSON.stringify(obj)), w = await core();
     const p = w.alloc(input.length);
     new Uint8Array(w.memory.buffer, p, input.length).set(input);
     let code;
@@ -95,7 +83,10 @@ export async function call50(f, obj) {
         throw Object.assign(new RangeError("Сумма выходит за допустимые границы. Операция не отправлена."),
             { code: out.error });
     }
+    if (code !== 0 && format === V2)
+        throw new Error("Не удалось построить доказательство shielded51-v2. Проверьте версию кошелька. Операция не отправлена.");
     if (code !== 0) throw new Error(out?.error || "Ошибка модуля доказательств.");
+    if (f === 4) checkProverFormat(out?.op, format);
     return out;
 }
 
@@ -121,13 +112,13 @@ export function dispose50(k) {
     if (k) k.sk = "";
 }
 export function parseAddress50(a) {
-    need(typeof a === "string" && a.startsWith(PREFIX50) && a.length === PREFIX50.length + 4 * Math.ceil(ADDR_LEN / 3),
+    need(typeof a === "string" && a.startsWith(PREFIX50) && a.length === PREFIX50.length + 4 * Math.ceil(ADDRESS50_BYTES / 3),
         "Это не скрытый адрес lrbz50.");
     let raw;
     try { raw = unb64(a.slice(PREFIX50.length)); } catch { fail("Скрытый адрес повреждён."); }
-    need(raw.length === ADDR_LEN && PREFIX50 + b64(raw) === a, "Скрытый адрес повреждён.");
-    const body = raw.subarray(0, ADDR_LEN - 4);
-    need(bytesToHex(checksum(body)) === bytesToHex(raw.subarray(ADDR_LEN - 4)), "Контрольная сумма скрытого адреса не сходится.");
+    need(raw.length === ADDRESS50_BYTES && PREFIX50 + b64(raw) === a, "Скрытый адрес повреждён.");
+    const body = raw.subarray(0, ADDRESS50_BYTES - 4);
+    need(bytesToHex(checksum(body)) === bytesToHex(raw.subarray(ADDRESS50_BYTES - 4)), "Контрольная сумма скрытого адреса не сходится.");
     const apk = bytesToHex(body.subarray(0, 32));
     need(canonical(apk), "Скрытый адрес повреждён.");
     return { apk, xpk: body.slice(32, 64), ek: body.slice(64) };
@@ -195,16 +186,22 @@ export async function open50(k, enc, cm, domain) {
 }
 
 // ── chain view ──
-// Keep the deployed nullifier and spent set unchanged. A wallet-side check
-// separates snapshots and spending keys across payment domains.
+// The same payment domain selects the spent index during recovery and proving.
 function requireDomain50(keys, domain) {
     need(hex32(keys?.domain) && keys.domain === domain,
         "Данные пула и кошелёк относятся к разным сетям или сеть не подтверждена. Обновите данные.");
+    return domain;
 }
 /** Download every leaf, check the tree against the node's root, find own notes. */
-export async function scan50(chain, k, onProgress) {
-    requireDomain50(k, chain.paymentNetworkDomain);
+export async function scan50(chain, k, onProgress, head) {
+    const network = requireDomain50(k, chain.paymentNetworkDomain);
+    if (import.meta.env?.VITE_LOGOS_TESTNET21 === "1") {
+        head ??= await chain.head();
+        need(poolProfileMatches(chain, head, network), "Сеть операции не подтверждена. Обновите данные Testnet.");
+    }
     const st = await chain.shieldedState();
+    if (head) need(stateFormat(head.shielded) === stateFormat(st),
+        "Формат анонимных операций изменился. Обновите данные.");
     need(st?.enabled === true && Number.isSafeInteger(st.count) && st.count >= 0 && hex32(st.root) && fee50(st) !== null,
         "Скрытые платежи в этой сети не включены.");
     const leaves = [];
@@ -246,14 +243,14 @@ export async function scan50(chain, k, onProgress) {
     }
     const notes = [];
     for (const l of leaves) {
-        const n = await open50(k, l.enc, l.cm, k.domain);
+        const n = await open50(k, l.enc, l.cm, network);
         if (!n) continue;
-        const c = await call50(2, { network: k.domain, sk: k.sk, value: n.value, rcm: n.rcm, nf: l.nf, j: l.j, cm: l.cm });
+        const c = await call50(2, { network, sk: k.sk, value: n.value, rcm: n.rcm, nf: l.nf, j: l.j, cm: l.cm });
         if (!c.ok) continue;
-        notes.push({ domain: k.domain, index: l.index, value: n.value, rcm: n.rcm, memo: n.memo, rho: c.rho, nf: c.nf, cm: l.cm, height: l.height, spent: spent.has(c.nf) });
+        notes.push({ domain: network, index: l.index, value: n.value, rcm: n.rcm, memo: n.memo, rho: c.rho, nf: c.nf, cm: l.cm, height: l.height, spent: spent.has(c.nf) });
     }
     const balance = notes.filter(n => !n.spent).reduce((a, n) => a + n.value, 0);
-    return { domain: k.domain, root, count: st.count, leaves: cms, notes, balance, state: st, fee: fee50(st), ops, nullifiers: spent, suspect, byNf };
+    return { domain: network, format: stateFormat(st), root, count: st.count, leaves: cms, notes, balance, state: st, fee: fee50(st), ops, nullifiers: spent, suspect, byNf };
 }
 
 // ── operations ──
@@ -270,17 +267,30 @@ export function selectNotes50(notes, total) {
     if (free.length >= 2 && free[0].value + free[1].value >= total) return [free[0], free[1]];
     return null;
 }
+// Encryption authenticates cm[j], and recovery derives rho[j] from the ordered nf pair.
+export function assertPlan50(plan, op) {
+    for (const field of ["nf", "cm"]) {
+        const expected = plan?.[field], actual = op?.[field];
+        need(Array.isArray(expected) && expected.length === 2 && Array.isArray(actual) && actual.length === 2 &&
+            [0, 1].every(i => hex32(expected[i]) && expected[i] === actual[i]),
+            "Операция не совпала с планом. Операция не отправлена.");
+    }
+}
 async function build(k, view, ins, outs, pubIn, pubOut, recipient) {
-    requireDomain50(k, view.domain);
+    const network = requireDomain50(k, view.domain);
     const o = outs.map(t => ({ ...t, apk: parseAddress50(t.address).apk, rcm: randomDigest50() }));
     const wireOuts = o.map(({ apk, value, rcm }) => ({ apk, value, rcm }));
-    const plan = await call50(3, { network: k.domain, spends: ins, outs: wireOuts });
+    const request = { network, format: stateFormat(view.state ?? view), spends: ins, outs: wireOuts,
+        pub_in: pubIn, pub_out: pubOut, recipient };
+    checkProverBalance(request);
+    const plan = await call50(3, { network, spends: ins, outs: wireOuts });
     const enc = [];
-    for (let j = 0; j < 2; j++) enc.push(await seal50(o[j].address, o[j].value, o[j].rcm, plan.cm[j], k.domain, o[j].memo));
+    for (let j = 0; j < 2; j++) enc.push(await seal50(o[j].address, o[j].value, o[j].rcm, plan.cm[j], network, o[j].memo));
     const seed = bytesToHex(crypto.getRandomValues(new Uint8Array(32)));
-    const built = await call50(4, { network: k.domain, leaves: view.leaves, root: view.root, spends: ins, outs: wireOuts,
-        pub_in: pubIn, pub_out: pubOut, recipient, enc, seed });
-    need(built?.op?.fee === (view.fee ?? fee50(view.state)), "Комиссия операции не совпала с комиссией сети. Операция не отправлена.");
+    const built = await call50(4, { ...request, leaves: view.leaves, root: view.root, enc, seed });
+    assertPlan50(plan, built?.op);
+    need(built.op.pub_in === pubIn && built.op.pub_out === pubOut && (built.op.recipient ?? null) === recipient,
+        "Операция не совпала с планом. Операция не отправлена.");
     return built;
 }
 /** Shield: build and let the node verify the operation BEFORE any value moves. */

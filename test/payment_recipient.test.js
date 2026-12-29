@@ -4,6 +4,7 @@ import { describe, expect, it, vi } from "vitest";
 import bs58 from "bs58";
 import { ed25519 } from "@noble/curves/ed25519";
 import { checkedRecipient, paymentAddress, paymentAddressCode } from "../src/payment_recipient.js";
+import { address51 } from "../src/receipt51.js";
 import { _internal, confirmAction } from "../src/ui/verify.js";
 import { deferredFeeFromRefusal, transferDebit, transferableBalance } from "../src/fees.js";
 
@@ -22,6 +23,16 @@ describe("payment recipient", () => {
         for (const invalid of [address(31, 255), address(33, 1), "1" + hybrid, rid + "\u200b", rid + "\u202e", rid.slice(0, 4) + " " + rid.slice(4)]) {
             expect(paymentAddress(invalid)).toBe(null);
         }
+    });
+
+    it("accepts a canonical KHE recipient only for the active network", () => {
+        const domain = "ab".repeat(32);
+        const khe = address51(new Uint8Array(32).fill(7), new Uint8Array(1952).fill(9), domain);
+        expect(paymentAddress(khe)).toBe(null);
+        expect(paymentAddress(khe, { networkDomain: domain })).toEqual({ address: khe, hybrid: true });
+        expect(checkedRecipient(khe, null, { networkDomain: domain }).address).toBe(khe);
+        expect(paymentAddress(khe, { networkDomain: "cd".repeat(32) })).toBe(null);
+        expect(paymentAddress(khe.slice(0, -1) + "1", { networkDomain: domain })).toBe(null);
     });
 
     it("does not accept a replacement with matching visible ends", () => {

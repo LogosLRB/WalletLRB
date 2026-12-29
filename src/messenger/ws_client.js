@@ -57,6 +57,8 @@ export function createMessengerWs(opts) {
         throw new TypeError("createMessengerWs: session.secrets.ed25519Seed/Pub required");
     }
     const session = opts.session;
+    // Reconnect only to the endpoint for which this reader was elected.
+    const url = _wsUrl();
     const onFrame = opts.onFrame || (() => {});
     const onReady = opts.onReady || (() => {});
     const onClose = opts.onClose || (() => {});
@@ -103,7 +105,6 @@ export function createMessengerWs(opts) {
 
     function _connect() {
         if (stopped) return;
-        const url = _wsUrl();
         if (!url) {
             try { onClose({ reason: "no_ws_url" }); } catch {}
             return;
@@ -124,6 +125,7 @@ export function createMessengerWs(opts) {
         }, 15_000);
 
         ws.onmessage = async (ev) => {
+            if (stopped) return;
             let msg;
             try { msg = JSON.parse(ev.data); } catch { return; }
             if (!msg || typeof msg !== "object") return;

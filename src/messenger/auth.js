@@ -7,7 +7,7 @@ const actions = new Set(["poll", "ack", "pad", "subscribe", "status"]);
 const encoder = new TextEncoder();
 const version = 2;
 
-function relayAudience(endpoint) {
+export function relayAudience(endpoint) {
     const url = new URL(endpoint, globalThis.location?.href);
     if (url.username || url.password || url.search || url.hash) {
         throw new Error("Invalid relay address");

@@ -1,3 +1,4 @@
+import { supportedFormat } from "../../shielded_format.js";
 // LRB50 candidate (Testnet D only): shielded notes. Amounts and recipients inside the pool are
 // not published; deposits into and withdrawals from the pool remain visible ordinary payments.
 import { useEffect, useRef, useState } from "preact/hooks";
@@ -103,7 +104,7 @@ export function Shielded() {
             connection50().then(c => valid() && setConn(c));
             const head = await liveHead37(chain, session, valid);
             if (!valid()) return;
-            if (!head.shielded || head.shielded.format !== "shielded50-v1")
+            if (!supportedFormat(head.shielded?.format))
                 throw Error("Скрытые платежи в этой сети пока не включены.");
             const domain = chain.paymentNetworkDomain;
             const k = await keys50(session.secrets, domain);
@@ -267,7 +268,7 @@ export function Shielded() {
         if (why) { fail(why); return; }
         if (exitMode === "fresh") {
             // The local counter may be new (restore, another browser): the chain confirms the account was never used.
-            say("Проверяем, что новый одноразовый счёт ещё не использовался…");
+            say("Проверяем, что новый отдельный счёт ещё не использовался…");
             const fresh = await write504(() => freshExit50({
                 reserve: after => reserveExit50(session.secrets, net.domain, after),
                 address: i => address27(session.secrets, net.domain, i),
@@ -281,7 +282,7 @@ export function Shielded() {
         const warnings = exitWarnings50({ state: view.state, height: tip, spends, amount: outMicro,
             recipient: target, mainAddress: net.own, fresh: exitMode === "fresh" });
         await run("Вывод из пула", [
-            { label: "Получатель", value: index !== null ? `Новый одноразовый счёт № ${number}` : target },
+            { label: "Получатель", value: index !== null ? `Новый отдельный счёт № ${number}` : target },
             ...(index !== null ? [{ label: "Адрес", value: target, mono: true },
                 { label: "Проверка в сети", value: skipped ? `счёт не использовался (пропущено занятых: ${skipped})` : "счёт не использовался" }] : []),
             { label: "Сумма", value: formatLgn(String(outMicro)) },
@@ -299,7 +300,7 @@ export function Shielded() {
     async function findExits() {
         if (busy || !valid()) return;
         if (!writer504()) { fail(OTHER_TAB504); return; }
-        lock(true); say("Ищем одноразовые счета вывода…");
+        lock(true); say("Ищем отдельные счета вывода…");
         try {
             // the exit list is written by the writer only, in its queue
             const found = await write504(async () => {
@@ -315,7 +316,7 @@ export function Shielded() {
             });
             if (!valid() || !found) return;
             setExits(exits50(net.scope));
-            say(found.length ? `Найдено счетов: ${found.length}.` : "Одноразовых счетов вывода в сети не найдено.");
+            say(found.length ? `Найдено счетов: ${found.length}.` : "Отдельных счетов вывода в сети не найдено.");
         } finally { if (valid()) lock(false); }
     }
 
@@ -364,7 +365,7 @@ export function Shielded() {
         <${Card} title="Вывести на открытый адрес">
             <p>${DISCLOSURE50.unshield}</p>
             <div role="radiogroup" aria-label="Куда вывести">
-                ${[["fresh", "Новый одноразовый счёт этого кошелька (рекомендуется)"], ["main", "Основной адрес"], ["other", "Другой адрес lrbpq2"]]
+                ${[["fresh", "Новый отдельный счёт этого кошелька (рекомендуется)"], ["main", "Основной адрес"], ["other", "Другой адрес lrbpq2"]]
                     .map(([id, label]) => html`<label class="radio" key=${id}>
                         <input type="radio" name="exit-target" value=${id} checked=${exitMode === id} disabled=${busy}
                             onChange=${() => setExitMode(id)} /> ${label}</label>`)}
@@ -384,7 +385,7 @@ export function Shielded() {
             </label>
             <p class="muted small">Готовая операция хранится на устройстве. Вкладка должна оставаться открытой до отправки.</p>
         <//>
-        <${Card} title="Выводы на одноразовые счета">
+        <${Card} title="Выводы на отдельные счета">
             ${exits.length > 0 && html`<p>Эти счета не связаны с вашим основным адресом. Если перевести с них средства на основной адрес, связь появится снова.</p>`}
             ${exits.map(e => html`<div key=${e.index + ":" + e.at}>
                 <p>Счёт № ${exitNumber50(e.index)} · ${e.recovered ? "найден в сети" : formatLgn(String(e.amount))}${Number.isSafeInteger(e.height) ? ` · блок ${e.height}` : ""}</p>
@@ -392,7 +393,7 @@ export function Shielded() {
                 <${Button} kind="secondary" disabled=${busy} onClick=${() => setSpendExit({ index: e.index, address: e.address, number: exitNumber50(e.index) })}>Перевести с этого счёта<//>
             </div>`)}
             <details><summary>Восстановить список после переустановки или в другом браузере</summary>
-                <p class="muted small">Кошелёк по очереди запросит у шлюза балансы ваших одноразовых счетов, пока не встретит ${RECOVERY_GAP50} неиспользованных подряд.
+                <p class="muted small">Кошелёк по очереди запросит у шлюза балансы ваших отдельных счетов, пока не встретит ${RECOVERY_GAP50} неиспользованных подряд.
                    Шлюз и Cloudflare увидят, что эти счета запрашивал один и тот же посетитель. Если это важно, сделайте это через Tor Browser.</p>
                 <${Button} kind="secondary" disabled=${busy || !net} onClick=${() => findExits().catch(e => fail(e?.message ?? "Поиск не выполнен."))}>Найти выводы в сети<//>
             </details>

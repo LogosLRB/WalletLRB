@@ -1,9 +1,8 @@
 // Staking screen — Sprint S3 port of v559 modules/staking.js UI.
 //
-// Five actions (v559 button labels, Russian):
+// Actions:
 //   "Положить"              → delegate(amount > 0)
-//   "Снять всю позицию (cooldown 6765 блоков)" → undelegate(0)
-//   "Забрать после cooldown"  → claim()
+//   "Снять всю позицию" / "Забрать стейк" → действие над выбранной позицией
 //   "Собрать %"              → harvest()
 //   "Обновить"               → reload stakeMy()
 //
@@ -14,24 +13,22 @@
 // picker is the right primary affordance — but the text field
 // remains for any future validator set growth or manual entry.
 //
-// Confirm modal mirrors Send.js — see ConfirmModal below.
-
-import { useEffect, useState } from "preact/hooks";
+import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 
 import { html } from "../htm.js";
-import { setAppState, useAppState } from "../state.js";
+import { getAppState, setAppState, useAppState } from "../state.js";
 import { ridFromSession } from "../app.js";
 import * as walletStore from "../../wallet_store.js";
 import {
     delegate,
-    undelegate,
-    claim,
     harvest,
     STAKE_COOLDOWN_BLOCKS,
     StakeBadValidator,
     StakeNonceConflict,
     StakeBadSignature,
 } from "../../staking.js";
+import { confirmStakeOperation, pendingStakeRecovery, reconcileStakeRecovery,
+    stakeClaimable, stakeUnlockHeight } from "../../stake_recovery.js";
 import {
     Button,
     Card,
@@ -45,7 +42,7 @@ import { confirmAction } from "../verify.js";
 
 const ACTION_LABELS = Object.freeze({
     delegate: "Стейкинг к валидатору",
-    undelegate: "Снятие стейка",
+    undelegate: "Начать выход из всей позиции",
     claim: "Возврат стейка и наград",
     harvest: "Получение наград",
 });
@@ -60,10 +57,23 @@ export function Staking() {
     const [validatorSel, setValidatorSel] = useState("");          // dropdown value
     const [validatorManual, setValidatorManual] = useState("");    // text input when "__manual__"
     const [amountLgn, setAmountLgn] = useState("");
-    const [my, setMy] = useState(null);                             // /stake/my response
+    const [view, setView] = useState(null);
+    const [stakePending, setPending] = useState(null);
     const [busy, setBusy] = useState(false);
     const [err, setErr] = useState(null);
     const [okMsg, setOkMsg] = useState(null);
+    const mounted = useRef(false);
+    const runningAction = useRef(false);
+    const loadSequence = useRef(0);
+    useLayoutEffect(() => {
+        mounted.current = true;
+        return () => { mounted.current = false; };
+    }, []);
+
+    function currentSession() {
+        const current = getAppState();
+        return mounted.current && current.chain === app.chain && current.session === app.session;
+    }
 
     // ─── parse / select helpers ─────────────────────────────
 
@@ -103,11 +113,41 @@ export function Staking() {
 
     async function loadMy() {
         if (!app.chain || !fromRid) return;
+        const { chain, session } = app;
+        const sequence = ++loadSequence.current;
+        const current = () => currentSession() && sequence === loadSequence.current;
+        setErr(null);
         try {
-            const j = await app.chain.stakeMy(fromRid);
-            setMy(j);
+            const saved = await pendingStakeRecovery(chain, fromRid);
+            if (!current()) return;
+            setPending(saved ?? null);
+            const [mine, head] = await Promise.allSettled([chain.stakeMy(fromRid), chain.head()]);
+            if (!current()) return;
+            setView({ chain, session, my: mine.value, finalized: head.value?.finalized });
+            if (saved && head.status === "fulfilled") {
+                const result = await reconcileStakeRecovery(chain, fromRid, {
+                    mine: mine.value, head: head.value, current,
+                });
+                if (!current()) return;
+                const unresolved = await pendingStakeRecovery(chain, fromRid);
+                if (!current()) return;
+                setPending(unresolved ?? null);
+                if (result.receipt) {
+                    const state = await walletStore.getState();
+                    if (!current()) return;
+                    setAppState({ walletState: state });
+                    setOkMsg(result.receipt.kind === "stake_undelegate"
+                        ? "Выход начат. После срока ожидания нажмите «Забрать стейк»."
+                        : "Возврат стейка подтверждён в финализированном блоке.");
+                    chain.balance(fromRid).then(balance => {
+                        if (current()) setAppState({ balance });
+                    }).catch(() => {});
+                }
+            }
+            if (mine.status === "rejected") throw mine.reason;
+            if (head.status === "rejected") throw head.reason;
         } catch (e) {
-            setErr("Ошибка: " + (e?.message ?? String(e)));
+            if (current()) setErr("Ошибка: " + (e?.message ?? String(e)));
         }
     }
 
@@ -115,6 +155,7 @@ export function Staking() {
         if (!app.chain) return;
         try {
             const j = await app.chain.validatorList();
+            if (!currentSession()) return;
             const list = Array.isArray(j?.validators) ? j.validators.filter(entry => entry.status === "Active") : [];
             setValidators(list);
             // Auto-select the first validator if nothing's picked yet,
@@ -124,19 +165,22 @@ export function Staking() {
             }
         } catch {
             // Silent — fall back to manual entry only.
-            setValidators([]);
+            if (currentSession()) setValidators([]);
         }
     }
 
     useEffect(() => {
+        setPending(null);
+        setOkMsg(null);
         loadMy();
         loadValidatorList();
         // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [app.chain, fromRid]);
+    }, [app.chain, app.session, fromRid]);
 
     // ─── action launchers ──────────────────────────────────
 
     async function runAction(action) {
+        if (runningAction.current) return;
         setErr(null);
         setOkMsg(null);
         if (!app.chain || !app.session) {
@@ -169,34 +213,19 @@ export function Staking() {
         if (action === "delegate") {
             fields.push({ label: "Сумма", value: formatLgn(amountMicro) });
         }
-        const fullWithdrawal = action === "undelegate";
-        const ok = await confirmAction({
-            kind: "Подтвердите операцию",
-            fields,
-            note: fullWithdrawal
-                ? `Снятие применится ко всей позиции (cooldown ${STAKE_COOLDOWN_BLOCKS} блоков).`
-                : null,
-            noteKind: "warn",
-            confirmLabel: "Подтвердить",
-            cancelLabel: "Отмена",
-        });
-        if (!ok) return;
-
+        runningAction.current = true;
         setBusy(true);
         try {
+            const ok = await confirmAction({
+                kind: "Подтвердите операцию", fields, confirmLabel: "Подтвердить", cancelLabel: "Отмена",
+            });
+            if (!ok || !currentSession()) return;
             let resp;
             if (action === "delegate") {
                 resp = await delegate(app.chain, app.session, {
                     validator,
                     amount_micro: amountMicro,
                 });
-            } else if (action === "undelegate") {
-                resp = await undelegate(app.chain, app.session, {
-                    validator,
-                    amount_micro: amountMicro,
-                });
-            } else if (action === "claim") {
-                resp = await claim(app.chain, app.session, { validator });
             } else {
                 resp = await harvest(app.chain, app.session, { validator });
             }
@@ -219,16 +248,16 @@ export function Staking() {
             setOkMsg(
                 {
                     delegate: "Делегация открыта",
-                    undelegate: "Начался период разблокировки",
-                    claim: "Стейк забран",
                     harvest: "Проценты собраны",
                 }[action] ?? "OK",
             );
             // Refresh balance + delegations after the chain commits (one slot).
             setTimeout(() => {
-                loadMy();
-                if (app.chain && fromRid) {
-                    app.chain.balance(fromRid).then((b) => setAppState({ balance: b })).catch(() => {});
+                if (currentSession()) {
+                    loadMy();
+                    app.chain.balance(fromRid).then(balance => {
+                        if (currentSession()) setAppState({ balance });
+                    }).catch(() => {});
                 }
             }, 800);
         } catch (e) {
@@ -242,12 +271,51 @@ export function Staking() {
                 setErr("Ошибка: " + (e?.message ?? String(e)));
             }
         } finally {
+            runningAction.current = false;
+            setBusy(false);
+        }
+    }
+
+    async function runPositionAction(action, validator) {
+        if (runningAction.current || !app.chain || !app.session) return;
+        runningAction.current = true;
+        setBusy(true);
+        setErr(null);
+        setOkMsg(null);
+        try {
+            const order = await confirmStakeOperation(app.chain, app.session, { action, validator }, position =>
+                confirmAction({
+                    kind: "Подтвердите операцию",
+                    fields: [
+                        { label: "Действие", value: ACTION_LABELS[action] },
+                        { label: "Владелец", value: position.rid, mono: true },
+                        { label: "Валидатор", value: position.validator, mono: true },
+                        { label: "Вся позиция", value: formatLgn(position.amount) },
+                        { label: "Номер поручения", value: String(position.nonce) },
+                    ],
+                    note: action === "undelegate"
+                        ? `Сумма в поручении равна нулю для выхода из всей позиции. Через ${STAKE_COOLDOWN_BLOCKS} блоков после включения обновите позиции и нажмите «Забрать стейк».`
+                        : null,
+                    noteKind: "warn",
+                    confirmLabel: action === "undelegate" ? "Начать выход из всей позиции" : "Забрать стейк",
+                    cancelLabel: "Отмена",
+                }), currentSession);
+            if (order && currentSession()) {
+                setPending(order);
+                await loadMy();
+            }
+        } catch (error) {
+            if (currentSession()) setErr("Ошибка: " + (error?.message ?? String(error)));
+        } finally {
+            runningAction.current = false;
             setBusy(false);
         }
     }
 
     // ─── render ────────────────────────────────────────────
 
+    const currentView = view?.session === app.session && view?.chain === app.chain ? view : null;
+    const my = currentView?.my;
     const apyPct = my?.apy_bps != null ? (Number(my.apy_bps) / 100).toFixed(2) : "—";
     const pendingTotal = my?.total_pending_reward ?? 0;
     const delegations = Array.isArray(my?.delegations) ? my.delegations : [];
@@ -317,12 +385,6 @@ export function Staking() {
                 <${Button} kind="primary" busy=${busy} onClick=${() => runAction("delegate")}>
                     Положить
                 <//>
-                <${Button} kind="secondary" busy=${busy} onClick=${() => runAction("undelegate")}>
-                    Снять всю позицию (cooldown ${STAKE_COOLDOWN_BLOCKS} блоков)
-                <//>
-                <${Button} kind="secondary" busy=${busy} onClick=${() => runAction("claim")}>
-                    Забрать после cooldown
-                <//>
                 <${Button} kind="secondary" busy=${busy} onClick=${() => runAction("harvest")}>
                     Собрать %
                 <//>
@@ -336,9 +398,16 @@ export function Staking() {
 
             ${err ? html`<${Notice} kind="error">${err}<//>` : null}
             ${okMsg ? html`<${Notice} kind="info">${okMsg}<//>` : null}
+            ${stakePending ? html`<${Notice} kind="warn">
+                Ожидается подтверждение поручения №${stakePending.nonce} у ${shortRid(stakePending.validator)}.
+                Нажмите «Обновить», чтобы свериться с финализированными блоками.
+            <//>` : null}
         <//>
 
         <${Card} title="Мои делегации">
+            <p>Для полного выхода нажмите «Снять всю позицию» у нужного валидатора.
+                Поле суммы выше не используется. Частичный выход недоступен.
+                Когда блок разблокировки финализирован, обновите список и нажмите «Забрать стейк».</p>
             <p class="muted small">
                 APY: ${apyPct}% · накоплено процентов: ${pendingTotal} µLGN · делегаций: ${delegations.length}
             </p>
@@ -347,11 +416,10 @@ export function Staking() {
                 : html`<ul class="activity-list">
                     ${delegations.map((d) => {
                         const pending = rewardsMap.get(d.validator) ?? 0;
-                        const state = d.undelegating
-                            ? `в cooldown (unlock в блоке ${
-                                  d.unlock_at_height ?? ((d.undelegate_height ?? 0) + STAKE_COOLDOWN_BLOCKS)
-                              })`
-                            : "активна";
+                        const unlock = stakeUnlockHeight(d);
+                        const claimable = stakeClaimable(d, currentView?.finalized);
+                        const state = claimable ? "доступна к возврату" : d.undelegating
+                            ? (unlock ? `срок ожидания до блока ${unlock}` : "выход начат") : "активна";
                         return html`<li class="activity">
                             <span class="activity-kind is-mono">${shortRid(d.validator, 8, 6)}</span>
                             <span class="activity-amount">${formatLgn(d.amount)}</span>
@@ -359,6 +427,12 @@ export function Staking() {
                             <span class="activity-ts">
                                 накопленные награды: ${pending} µLGN
                             </span>
+                            ${d.undelegating === false || claimable ? html`<div style="grid-column: 1 / -1">
+                                <${Button} kind="secondary" busy=${busy} disabled=${Boolean(stakePending)}
+                                    onClick=${() => runPositionAction(claimable ? "claim" : "undelegate", d.validator)}>
+                                    ${claimable ? "Забрать стейк" : "Снять всю позицию"}
+                                <//>
+                            </div>` : null}
                         </li>`;
                     })}
                 </ul>`}

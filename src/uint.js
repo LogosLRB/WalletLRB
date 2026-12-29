@@ -13,3 +13,11 @@ export function asJsonU64(value) {
     if (n > BigInt(Number.MAX_SAFE_INTEGER)) throw new RangeError("Integer exceeds Number.MAX_SAFE_INTEGER for JSON serialisation");
     return Number(n);
 }
+
+export const isBlockHeight = n => Number.isSafeInteger(n) && n > 0;
+
+export function parseBlockHeight(text) {
+    if (typeof text !== "string" || !/^[1-9][0-9]{0,15}$/.test(text)) return null;
+    const height = Number(text);
+    return isBlockHeight(height) ? height : null;
+}

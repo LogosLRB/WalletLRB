@@ -1,12 +1,13 @@
 // Release-pinned profile, LRB42 Testnet D. Pure, no storage or I/O.
 // Trusted chain, domain and any earlier checkpoint come from the caller.
 // A proposer signature is not a quorum certificate, freshness or a state root.
+import { MAX_ROUND_BYTES } from "./shielded_format.js";
 import { blake3 } from "@noble/hashes/blake3";
 import { hexToBytes, bytesToHex } from "@noble/hashes/utils";
 import { ed25519 } from "@noble/curves/ed25519";
 import { verify as verifyPq } from "./crypto/ml_dsa.js";
-import { ridFromEd25519Pub, isCommittedPaymentRid } from "./tx.js";
-import { verifyFinality, verifyRegistration33, verifyShielded50, checkLedgerReceipt as ledger, checkRegistrationReceipt as grant } from "./round_finality.js";
+import { ridFromEd25519Pub, isBoundPaymentRid } from "./tx.js";
+import { genesisCommittee, verifyRoundCertificate, checkLedgerReceipt as ledger, checkRegistrationReceipt as grant } from "./round_finality.js";
 const text = new TextEncoder();
 const utf8 = s => text.encode(s);
 const valid = b => { if (!b) throw Error("unverified block"); };
@@ -42,12 +43,15 @@ function hash(...parts){
 // Consensus constants copied from LRB42 resonance.rs. Height is u64, time u128.
 const tags=["LOGOS:RESONANCE:v1","f1=7.83Hz:SCHUMANN","f2=1.618Hz:GOLDEN_RATIO",
     "f3=432Hz:NATURAL_A","f4=864Hz:OVERTONE","L0=LOGOS-PRIME:1618033"];
-function verifyHash(b){
+function verifyHash(b,rotation,domain){
     const txs=b.txs;
     const parts=[...tags,b.prev_hash,b.proposer,little(b.height,8),little(b.timestamp_ms,16)];
     for(const t of txs){
-        exact(t,"amount,bundle_verified,fee,from,id,network_domain,nonce,pq_public_key,pq_signature,public_key,signature,to");
-        valid(digest(t.id) && isCommittedPaymentRid(t.from) && isCommittedPaymentRid(t.to));
+        // The dedicated rotation shape and owner signatures were checked by the QC verifier.
+        if(!rotation){
+            exact(t,"amount,bundle_verified,fee,from,id,network_domain,nonce,pq_public_key,pq_signature,public_key,signature,to");
+            valid(digest(t.id) && isBoundPaymentRid(t.from,domain) && isBoundPaymentRid(t.to,domain));
+        }
         parts.push(t.from,t.to,little(t.amount,8),little(t.nonce,8),fixed(t.public_key,32));
     }
     valid(new Set(txs.map(t=>t.id)).size===txs.length);
@@ -60,81 +64,34 @@ function point(p){
     const a=ed25519.ExtendedPoint.fromHex(p,false);
     valid(!a.isSmallOrder() && a.isTorsionFree());
 }
-function committee(genesis,expect){
-    valid(digest(expect.domain) && typeof expect.chain==="string" &&
-        /^logos-lrb21-test-[0-9a-f]{32}$/.test(expect.chain));
-    const profile=canonical(genesis,192*1024);
-    valid(hash(genesis)===expect.domain && Array.isArray(profile) && profile.length===10);
-    const [tag,rule,g,keys,feed,payer,online,count,batch,target]=profile;
-    valid(tag==="LOGOS/TESTNET21/GENESIS/v1" && rule==="4/3+dual-from-1" && g.chain_id===expect.chain &&
-        Array.isArray(keys) && keys.length===4 && g.validators.length===4 && feed.treasury==null &&
-        feed.sources.length===4 && isCommittedPaymentRid(payer) && online===true &&
-        count===0 && nat(batch) && batch>0 && batch<=16 && target===0);
-    const seats=keys.map(({ed,ml},i)=>{
-        const publicEd=fixed(ed,32),publicMl=fixed(ml,1952);
-        valid(g.validators[i].pubkey_hex===bytesToHex(publicEd));
-        point(publicEd);
-        return {publicEd,publicMl,rid:ridFromEd25519Pub(publicEd)};
-    });
-    valid(new Set(seats.map(e=>e.rid)).size===4 && new Set(seats.map(e=>bytesToHex(e.publicMl))).size===4);
-    return {seats,batch};
-}
-function signedOperation(envelope,b,expect,genesis){
-    const p=envelope.proof;
-    valid(envelope.height===b.height && p.genesis===genesis);
-    const proposal=canonical(p.value,512*1024);
-    valid(JSON.stringify(proposal.block)===JSON.stringify(b));
-    const common={domain:expect.domain,chain:expect.chain,height:b.height,seat:expect.seat};
-    if(p.format==="registration33-v1"){
-        valid(!b.txs.length);
-        const rid=proposal.registration.rid;
-        const qc=verifyRegistration33(envelope,{...common,rid});
-        valid(qc.verified && qc.block===b.block_hash);
-        return {kind:"registration",votes:qc.voters.length};
-    }
-    if(p.format==="shielded50-v1"){
-        valid(!b.txs.length);
-        const qc=verifyShielded50(envelope,common);
-        valid(qc.verified && qc.block===b.block_hash);
-        return {kind:"shielded",votes:qc.voters.length,shielded:qc.shielded};
-    }
-    valid(p.format==="round21-v1" && b.txs.length>0);
-    let votes=0;
-    for(const t of b.txs){
-        const record={height:b.height,txid:t.id,amount:t.amount,nonce:t.nonce,from:t.from,
-            to:t.to,timestamp_ms:b.timestamp_ms,proof:p};
-        const qc=verifyFinality(record,{...common,txid:t.id});
-        valid(qc.verified && qc.block===b.block_hash);
-        votes=qc.voters.length;
-    }
-    return {kind:"payment",votes};
-}
 export function checkBlockOrigin({genesis,block:b,certificate=null},expected){
     try{
-        const {seats,batch}=committee(genesis,expected);
         exact(b,"block_hash,height,pq_signature,prev_hash,proposer,proposer_signature,sigma,timestamp_ms,txs,uuid");
         valid(nat(b.height)&&b.height>0&&b.height===expected.height&&
             (digest(b.prev_hash)||(b.height===1 && typeof b.prev_hash==="string" && b.prev_hash.length<=128))&&
-            digest(b.sigma)&&digest(b.block_hash)&&Array.isArray(b.txs)&&b.txs.length<=batch);
-        let qc=null;
-        if(certificate!==null)qc=signedOperation(certificate,b,expected,genesis);
-        valid(!b.txs.length || qc!==null);
-        // Only use a successor after the release-pinned verifier has checked
-        // both transition quorums, member consent, activation and the block QC.
-        if(expected.seat!=null){
-            valid(qc!==null);
-            if(b.height>=expected.seat.activation){
-                valid(qc.kind==="payment");
-                const {plan}=canonical(certificate.proof.handoff,256*1024);
-                const publicEd=fixed(plan.incoming.ed,32),publicMl=fixed(plan.incoming.ml,1952);
-                point(publicEd);
-                seats[plan.slot]={publicEd,publicMl,rid:ridFromEd25519Pub(publicEd)};
-            }
+            digest(b.sigma)&&digest(b.block_hash)&&Array.isArray(b.txs));
+        let qc=null, committee;
+        if(certificate===null){
+            valid(!b.txs.length && expected.seat==null);
+            const root=genesisCommittee(genesis,expected);
+            committee=root.committee;
+            const floor=expected.floor;
+            if(floor?.height===b.height-1 && floor.nextCommittee!==undefined)
+                valid(floor.nextCommittee===hash(JSON.stringify(root.profile[3])));
+        }else{
+            valid(certificate.proof.genesis===genesis &&
+                JSON.stringify(canonical(certificate.proof.value,MAX_ROUND_BYTES).block)===JSON.stringify(b));
+            qc=verifyRoundCertificate(certificate,expected);
+            committee=qc.committee;
         }
+        const seats=committee.map(({classical:publicEd,pq:publicMl})=>{
+            point(publicEd);
+            return {publicEd,publicMl,rid:ridFromEd25519Pub(publicEd)};
+        });
         const seat=seats.findIndex(m=>m.rid===b.proposer);
         valid(seat>=0);
         const {publicEd,publicMl}=seats[seat];
-        verifyHash(b);
+        verifyHash(b,qc?.kind==="rotation",expected.domain);
         const m=utf8(b.block_hash),s=decode(b.proposer_signature,64);
         point(s.subarray(0,32));
         exact(b.pq_signature,"pq_signature,version");
@@ -152,7 +109,8 @@ export function checkBlockOrigin({genesis,block:b,certificate=null},expected){
         const mode=qc?"quorum":"author-only";
         // Never return unbound fields (UUID, balance, supply, TLS counters, etc.).
         return {mode,height:b.height,block:b.block_hash,previous:b.prev_hash,seat,
-            proposerDual:true,payments:b.txs.length,operation:qc?.kind??null,quorum:qc?.votes??0,
+            proposerDual:true,payments:qc?.kind==="payment" ? b.txs.length : 0,
+            operation:qc?.kind??null,quorum:qc?.voters.length??0,nextCommittee:qc?.nextCommittee,
             certifiedInclusion:qc!==null,freshnessVerified:false,stateVerified:false};
     }catch{return {mode:"rejected",certifiedInclusion:false,freshnessVerified:false,stateVerified:false};}
 }
@@ -167,7 +125,7 @@ function checkedReceipt(record,verified){
     const seat=pin===undefined && at===undefined ? null : {pin,activation:Number(at)};
     const {proof,height}=record;
     const origin=checkBlockOrigin({genesis:proof.genesis,
-        block:canonical(proof.value,512*1024).block,certificate:{height,proof}},
+        block:canonical(proof.value,MAX_ROUND_BYTES).block,certificate:{height,proof}},
         {chain:import.meta.env.VITE_BOUND_PAYMENT_CHAIN_ID,
          domain:import.meta.env.VITE_BOUND_PAYMENT_DOMAIN,
          height:verified.height,block:verified.block,seat});
